@@ -2,6 +2,17 @@
 
 *Mechanical Oracle Designed Only for Knowledge*
 
+## System Architecture: Two Planes
+
+As of the M0 architectural review (2026-12-30), MODOK is **two planes**, documented as two separate HLDs sharing one repository:
+
+- **Diagnostic Memory plane** — this document. Everything below is unchanged by the addition of the second plane: the same problem, approach, goals, non-goals, components, and key design decisions as before. This plane remains a passive memory/retrieval tool — it still does not execute, plan, or authorize anything.
+- **Execution Controller plane** — `docs/controller-high-level-design.md`. A new, independent process, introduced deliberately (not organically) to carry out authorized engineering work on enrolled repositories. It is a *caller* of this plane, exactly like any other agent described in Target Users below — it reaches MODOK only through the existing CLI's `--json` output, never by importing `modok.*` internals.
+
+This is a deliberate exception to "one HLD per project": two genuinely separate deployables, lifecycles, and arrows of intent, kept in one repository for now because a single-user deployment doesn't yet justify two repositories (see `docs/adr/0001-controller-plane-separation.md`). If that stops being true, the controller plane can be extracted wholesale without touching this document.
+
+The decision record for the plane split and every cross-cutting choice it required lives in `docs/adr/`.
+
 ## Problem
 
 Diagnosing a customer issue in a software project requires orienting across many artifacts — design docs, code, tests, known issues, prior fixes, deployment events — before any useful inspection can begin. This orientation work is slow, lossy, and not retained between incidents. Agents (Claude, ChatGPT, local models, VS Code agents) repeat the same traversal from scratch every session, with no memory of what was relevant last time.
@@ -41,7 +52,9 @@ Source systems remain authoritative for their own domain of record; MODOK is aut
 | Original tickets | The ticketing/CRM system that raised them |
 | Test execution | The CI system that ran them |
 | Deployment events | The deployment system |
-| Investigation state, evidence relationships, trigger history, workflow transitions, and the explanation of *why* a workflow advanced | **MODOK** |
+| Investigation state, evidence relationships, trigger history, workflow transitions, and the explanation of *why* a workflow advanced | **MODOK** (this plane) |
+| Execution run/task state, leases, retries, authorization decisions | **MODOK Controller** (`docs/controller-high-level-design.md`) — never this plane; see `docs/adr/0003-sqlite-run-state.md` |
+| Execution-related GitHub issue updates (acknowledgement, status, blocker, completion for authorized runs) | **MODOK Controller** — distinct from, and never overlapping with, this plane's own standing-query comments; see `docs/adr/0005-github-reporting-split.md` |
 
 MODOK never becomes the source of record for code, tickets, tests, or deployments — it ingests references to them (paths, ticket IDs, commit SHAs) and stores the graph of relationships and triggering evidence between them. This is why `Investigation` (see Key Design Decisions) records *which* standing query fired and *what evidence* completed the match, rather than duplicating the underlying issue or fix content.
 
@@ -74,7 +87,7 @@ MODOK never becomes the source of record for code, tickets, tests, or deployment
 - MODOK does not replace reading current repo files or running tests. It points; the agent reads.
 - MODOK does not produce a diagnosis. It produces a debug packet. The agent reasons.
 - Live incident streaming from external systems via a dedicated broker (Kafka, Kinesis, SQS, AWS/CloudWatch eventing) remains a future vision item, not a v1 requirement, and this project does not add one. GitHub Actions CI activity (workflow runs, jobs, test results) is ingested through the same existing 30-second GitHub poller already used for issues and PRs — an extension of an existing polled source, not a new streaming ingestion architecture. Standing-query-based pattern detection *over already-ingested graph state* remains in scope regardless of which poller wrote the evidence.
-- A generalized workflow engine, multi-agent orchestration, and arbitrary user-authored standing queries are out of scope. MODOK installs a small, fixed set of maintained standing queries — it does not expose a query-authoring surface to agents or users in v1.
+- A generalized workflow engine, multi-agent orchestration, and arbitrary user-authored standing queries are out of scope **for this plane**. MODOK installs a small, fixed set of maintained standing queries — it does not expose a query-authoring surface to agents or users in v1. (This was always a statement about the diagnostic/standing-query subsystem specifically. The Execution Controller plane in `docs/controller-high-level-design.md` is exactly the workflow-engine capability this line rules out *here* — introduced deliberately as a separate plane with its own HLD and Non-Goals, not as a quiet reversal of this one. See `docs/adr/0001-controller-plane-separation.md`.)
 - MODOK does not enforce access control in v1. It is a single-user or trusted-team tool.
 - The Demo UI is not a production-grade application. It has no authentication, no persistent database, and no multi-user support.
 - Dependency-graph ingestion (package/version topology, manifest and lockfile facts, and historical dependency changes) is ingested through the same existing 30-second GitHub poller, on its own cursor — not a new broker, polling service, or standing query, and it does not depend on the `Investigation`/standing-query machinery. It surfaces graph facts a human or agent can inspect alongside ordinary code changes; it does not perform automated regression diagnosis, multi-issue aggregation, root-cause confirmation, or claim causation from recency alone.
@@ -397,6 +410,9 @@ User-selected: **Feature only**, for v1. Coverage was the deciding factor — `H
 
 ## References
 
+- `docs/controller-high-level-design.md` — the Execution Controller plane's HLD
+- `docs/adr/` — cross-cutting architectural decision records for the two-plane split
+- `MODOK-Evolution-Plan.md` — the roadmap that motivated the two-plane architecture
 - `docs/modok-setup-brainstorm.md` — original architecture brainstorm
 - `docs/setup.md` — platform bootstrap guide (Quine, LLM backend, `modok` install)
 - `docs/project-setup.md` — adding a project repo, registry bootstrap, first ingestion
