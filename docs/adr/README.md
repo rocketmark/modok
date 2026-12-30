@@ -2,7 +2,7 @@
 
 Cross-cutting decisions that span both MODOK planes (diagnostic memory and execution controller), or that set a precedent either plane's own HLD "Key Design Decisions" section defers to. Decisions local to one plane stay in that plane's HLD, matching the rest of this project's convention — ADRs exist here only for choices that would otherwise have no single home.
 
-Numbered, append-only. A decision is never edited in place once accepted — if it changes, a new ADR supersedes it and says so explicitly. (This differs deliberately from the HLD/LLD "mutation, not accumulation" rule: those reflect current intent, these are a dated log of how we got here.)
+Numbered, append-only. A *settled* decision is never edited in place — if it changes, a new ADR supersedes it and says so explicitly. (This differs deliberately from the HLD/LLD "mutation, not accumulation" rule: those reflect current intent, these are a dated log of how we got here.) The one carve-out: an ADR that explicitly flagged part of itself as an open sub-question (e.g. "this is a judgment call, not settled here") may be edited in place to close that specific sub-question once a later review resolves it — this is completing a decision that admitted it was incomplete, not reversing one that was settled. ADR-0008, 0009, and 0010 were each finalized this way on a third review round (2026-12-30); each carries a dated note at the point it was completed, so the in-place edit is itself traceable.
 
 | ADR | Title | Status |
 |---|---|---|
@@ -13,7 +13,7 @@ Numbered, append-only. A decision is never edited in place once accepted — if 
 | [0005](0005-github-reporting-split.md) | GitHub reporting authority split between planes | Accepted |
 | [0006](0006-resource-governance.md) | Resource governance under the shared 24 GB unified-memory budget | Accepted |
 | [0007](0007-pointer-first-execution-plane.md) | Pointer-first memory discipline extends to the execution plane | Accepted (clarified 2026-12-30: ledger vs. transient work packets) |
-| [0008](0008-durable-event-journal.md) | Durable, diagnostic-plane-owned event journal (amends 0004) | Accepted |
-| [0009](0009-revision-specific-authorization.md) | Revision-specific, actor-attributed authorization (amends 0004) | Accepted |
-| [0010](0010-github-publication-reconciliation.md) | GitHub publication exactly-once semantics via reconciliation (amends 0005) | Accepted |
+| [0008](0008-durable-event-journal.md) | Durable, diagnostic-plane-owned event journal (amends 0004) | Accepted (finalized 2026-12-30: retention ceiling, invalid-cursor detection, gap recovery) |
+| [0009](0009-revision-specific-authorization.md) | Revision-specific, actor-attributed authorization (amends 0004) | Accepted (finalized 2026-12-30: revocation, self-authorization, material-change handling) |
+| [0010](0010-github-publication-reconciliation.md) | GitHub publication exactly-once semantics via reconciliation (amends 0005) | Accepted (finalized 2026-12-30: three-outcome check closes the uncertain-outcome loophole) |
 | [0011](0011-llm-gateway-reuse-and-cross-plane-resource-contention.md) | LLM gateway reuse via CLI/JSON; cross-plane oMLX contention (amends 0002, 0006) | Accepted |

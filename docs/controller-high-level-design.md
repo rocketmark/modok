@@ -91,12 +91,18 @@ Critical invariants for all of the above are identified in `docs/controller-prop
    │              SQLite: candidate_events (admission_key UNIQUE)          │
    │                                 │                                      │
    │                                 ▼                                      │
-   │           Authorization Gate — checked TWICE (ADR-0009)               │
-   │   (1) RECEIVED→AUTHORIZED: allowed repo/actor/branch, label present,  │
-   │       actor ≠ controller identity; records issue_author vs           │
-   │       authorizing_actor + pinned revision, never conflated           │
-   │   (2) AUTHORIZED→EXECUTING: re-check label is still present           │
-   │       against LIVE GitHub state (revocation / staleness)              │
+   │        Authorization Gate — checked at 2 transitions + every          │
+   │              capability/worker boundary (ADR-0009, finalized)         │
+   │   (1) RECEIVED→AUTHORIZED: allowed repo/branch, label present,        │
+   │       authorizing_actor classified human-or-not FIRST — no non-human  │
+   │       actor ever qualifies, even if allowlisted by name; records     │
+   │       issue_author vs authorizing_actor + pinned CONTENT HASH         │
+   │   (2) AUTHORIZED→EXECUTING, and at every call boundary during        │
+   │       EXECUTING/VERIFYING: re-check against LIVE GitHub state —       │
+   │       revoked (label gone) → block at next safe boundary, preserve   │
+   │       worktree, require fresh authorization to resume;                │
+   │       stale (hash mismatch, or unverifiable) → BLOCKED, never        │
+   │       executes on old OR new content                                  │
    │                                 │                                      │
    │                                 ▼                                      │
    │              SQLite: runs (RECEIVED → AUTHORIZED → ... )              │
@@ -122,9 +128,10 @@ Critical invariants for all of the above are identified in `docs/controller-prop
    │                    Verification + policy gates                       │
    │                                 │                                      │
    │                                 ▼                                      │
-   │     GitHub Reporter (controller's own bot identity) — checks for      │
-   │     its own stable marker on GitHub BEFORE every post/retry; blocks   │
-   │     rather than guesses if that check itself is uncertain (ADR-0010)  │
+   │     GitHub Reporter (controller's own bot identity) — 3-outcome       │
+   │     check (FOUND / NOT_FOUND / UNCERTAIN) BEFORE every post/retry;    │
+   │     only NOT_FOUND permits a write; UNCERTAIN (incl. ambiguous       │
+   │     marker match) always blocks, never guesses (ADR-0010)             │
    │        acknowledgement / status / blocker / completion / PR link      │
    │                   (ADR-0005 — never the diagnostic plane's            │
    │                    "triggered"/"results" comments)                    │
@@ -137,7 +144,14 @@ Critical invariants for all of the above are identified in `docs/controller-prop
 
 **Candidate-Event Consumer** — lives in the controller. Maintains a persistent cursor (`journal_seq` watermark) over the Event Journal for efficiency; correctness comes from the `UNIQUE` constraint on `admission_key` in its own `candidate_events` table, not from the cursor being exactly right — replaying any range, including an already-processed one, is always safe. Falls back to a bounded reconciliation sweep (reusing the same fast-path-plus-sweep-backstop shape the diagnostic plane already uses for File/Root-Cause Escalation) if the journal shows a gap past its retention floor. Excludes events authored by the controller's own bot identity (self-trigger prevention).
 
-**Authorization Gate** — checked at two points, not one (`docs/adr/0009-revision-specific-authorization.md`). First at `RECEIVED → AUTHORIZED`: evaluates project enrollment, triggering label, approved actor, allowed branch; records `issue_author` and `authorizing_actor` as distinct fields, plus `authorization_evidence` (a pointer to the specific GitHub authorizing event) and a pinned issue-content revision. Second, again, at `AUTHORIZED → EXECUTING`: re-validates the label is still present against *live* GitHub state immediately before anything consequential happens — this is what makes revocation and staleness handling real rather than a one-time check. Policy configuration (allowed repos, label name, approved actors, self-authorization permitted or not) is operator-set data, not inferred.
+**Authorization Gate** — checked at two state-machine points plus continuously during execution, finalized on third review round (`docs/adr/0009-revision-specific-authorization.md`):
+
+- **`RECEIVED → AUTHORIZED`**: evaluates project enrollment, triggering label, allowed branch, and — critically — classifies `authorizing_actor` by GitHub actor type before anything else. Self-authorization (the issue's own author authorizing it) is permitted **only** when that author is a human on the approved-operator allowlist; **no non-human actor — not the controller's own identity, not any other bot, App, or service account — ever qualifies as `authorizing_actor`, regardless of allowlist membership.** Records `issue_author` and `authorizing_actor` as distinct fields always, plus `authorization_evidence` (a pointer to the specific GitHub authorizing event) and a pinned issue-content hash (not a timestamp — content hashes don't false-positive on unrelated metadata changes).
+- **`AUTHORIZED → EXECUTING`**, and again at **every capability/worker-call boundary during `EXECUTING`/`VERIFYING`**: re-validates against *live* GitHub state. Two independent failure modes, both fail-safe, both requiring a genuinely fresh authorizing event to recover from (never a reuse of the original):
+  - *Revocation* (label now absent): **block at the next safe boundary** — no new capability/worker call or external side effect starts; work already in flight reaches its own next boundary; the worktree is preserved untouched for inspection; the run moves to `BLOCKED`.
+  - *Staleness* (current content hash ≠ pinned hash, including when the original can't even be re-verified — API failure, deletion): treated identically to a confirmed material change. The run executes against neither the stale pinned content nor the new unauthorized content; it moves to `BLOCKED: stale authorization`. No attempt is made to classify "trivial" vs. "material" edits — any mismatch, or any inability to confirm there was no mismatch, blocks.
+
+Policy configuration (allowed repos, label name, approved human operators) is operator-set data, not inferred.
 
 **Run Ledger** — the SQLite database from `docs/adr/0003-sqlite-run-state.md`. Owns the state machine from `MODOK-Evolution-Plan.md` §4 (`RECEIVED → AUTHORIZED → PLANNING → READY → EXECUTING → VERIFYING → REVIEW_READY → COMPLETED`, with `REJECTED` / `BLOCKED` / `RETRY_WAIT` / `ESCALATED` / `FAILED` / `CANCELLED` branches), leases, retry counters, authorization provenance fields (above), and durable publication keys for GitHub comments. Backup/retention/replay-safety specified in ADR-0003's addendum.
 
@@ -145,7 +159,7 @@ Critical invariants for all of the above are identified in `docs/controller-prop
 
 **Worker Adapters** — M4 (oMLX, via a new `modok llm-complete --json` CLI command that wraps the diagnostic plane's existing gateway implementation rather than importing it — `docs/adr/0011`) and M5 (cloud workers, separately gated on verifying non-interactive invocation and usage policy). Workers propose; they never execute arbitrary commands or gain permissions for themselves. Workers consume **transient work packets**, which may legitimately contain bounded source content (ADR-0007) — distinct from the Run Ledger, which never does.
 
-**GitHub Reporter** — the controller's sole channel for execution-run comments, under its own bot identity, embedding a stable content-based marker and checking GitHub for that marker before every post or retry — never trusting its own local record alone to mean "this happened" (`docs/adr/0010-github-publication-reconciliation.md`). Blocks rather than guesses if that check is itself uncertain.
+**GitHub Reporter** — the controller's sole channel for execution-run comments, under its own bot identity, embedding a stable content-based marker and checking GitHub for that marker before every post or retry — never trusting its own local record alone to mean "this happened" (`docs/adr/0010-github-publication-reconciliation.md`, finalized third review round). The check has exactly three outcomes: `FOUND` (exact marker match — mark complete, don't write), `NOT_FOUND` (confirmed absent — the only outcome that permits a write), and `UNCERTAIN` (unreachable, rate-limited, or a partial/ambiguous marker match — always blocks; only the check itself may retry, bounded, never the write).
 
 ### CLI/JSON contract (ADR-0002, ADR-0011) — what this HLD requires of it
 
@@ -183,8 +197,8 @@ Mirrors the Goals section as falsifiable claims, in the same style as the diagno
 
 - A crash or restart mid-run resumes from the last committed state transition or reports `BLOCKED` for reconciliation — never silently retries a side effect already performed — falsified by any duplicate commit, comment, or PR across a controlled crash/restart test.
 - Duplicate or out-of-order delivery of the same GitHub event, including a replay of the event journal from an arbitrary earlier cursor, produces exactly one row in `candidate_events` and at most one run — falsified by any test that produces two runs from one admission key (CTRL-PROP-001–003).
-- An unauthorized issue (wrong repo, wrong actor, missing label) produces no run and no GitHub comment from the controller; a revoked label (removed before the `EXECUTING` check) halts the run before anything consequential happens — falsified by any observed authorization bypass or by any run that executes after its authorization was withdrawn (CTRL-PROP-005–006).
-- A GitHub comment or PR is never created twice for the same `(run_id, milestone)`, including across a crash that occurs after the GitHub API call succeeds but before the local record commits — falsified by any duplicate found during a crash-after-send injection test (CTRL-PROP-007).
+- An unauthorized issue (wrong repo, non-human actor regardless of allowlist, missing label) produces no run and no GitHub comment from the controller; a revoked label halts further dispatch at the next safe boundary and preserves the worktree rather than aborting or continuing; an issue edited after authorization (any content-hash mismatch, or an unverifiable comparison) blocks rather than executing against either the stale or the new content — falsified by any observed authorization bypass, any run that executes after revocation or a content mismatch, or any non-human actor ever recorded as `authorizing_actor` (CTRL-PROP-005, 006, 010).
+- A GitHub comment or PR is never created twice for the same `(run_id, milestone)`, including across a crash that occurs after the GitHub API call succeeds but before the local record commits, and a write is never attempted while its reconciliation check is `UNCERTAIN` (including an ambiguous marker match) — falsified by any duplicate found during a crash-after-send injection test, or any write observed before its check resolved to `NOT_FOUND` (CTRL-PROP-007).
 - Disabling or killing the controller process entirely leaves the diagnostic plane's existing test suite and a live standing-query fixture passing unchanged — falsified by any diagnostic-plane regression attributable to the controller's presence, absence, or the new Event Journal writer specifically (CTRL-PROP-009).
 - The controller's run ledger, inspected directly, contains no full ticket body, file content, or model transcript — only pointers and status; a transient work packet, inspected *during* a run, legitimately does contain bounded source content and this is not a violation — falsified by finding durable content in the ledger, or by a packet's construction not being traceable back to a pointer.
 
