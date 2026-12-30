@@ -314,6 +314,36 @@ async def test_ingest_issue_ticket_kind_none_when_no_labels(ingester, mock_clien
 
 
 # ---------------------------------------------------------------------------
+# GHING-ISSUE-004 — raw labels passed through to CustomerIssueData, for
+# M1.2b's trigger-label check (not just the derived ticket_kind category)
+# ---------------------------------------------------------------------------
+
+
+# @spec GHING-ISSUE-004
+@pytest.mark.asyncio
+async def test_ingest_issue_passes_raw_labels_to_customer_issue_data(ingester, mock_client):
+    issue = make_issue(number=24, labels=["modok:ready", "bug"])
+
+    with patch("modok.ingestion.github.run_ingest_event") as mock_run:
+        await ingester.ingest_issue(issue)
+
+    event = mock_run.call_args[0][0]
+    assert event.data.labels == ("modok:ready", "bug")
+
+
+# @spec GHING-ISSUE-004
+@pytest.mark.asyncio
+async def test_ingest_issue_labels_empty_tuple_when_no_labels(ingester, mock_client):
+    issue = make_issue(number=25)
+
+    with patch("modok.ingestion.github.run_ingest_event") as mock_run:
+        await ingester.ingest_issue(issue)
+
+    event = mock_run.call_args[0][0]
+    assert event.data.labels == ()
+
+
+# ---------------------------------------------------------------------------
 # GHING-ISSUE-003 — ticket_kind_from_labels pure function
 # ---------------------------------------------------------------------------
 

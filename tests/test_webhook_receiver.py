@@ -650,6 +650,19 @@ def test_gh_issue_actions_produce_customer_issue(action):
     assert event.kind == "customer_issue"
 
 
+# @spec GHING-ISSUE-004
+def test_gh_issue_webhook_passes_raw_labels_through():
+    """Parity with the poll path (test_ingest_issue_passes_raw_labels_to_customer_issue_data
+    in tests/test_ingestion_github.py) -- both normalization paths must produce
+    identical CustomerIssueData, labels included, per HLD Key Design Decision #12."""
+    from modok.webhook.adapters.github import GitHubAdapter
+
+    adapter = GitHubAdapter()
+    payload = _make_issue_payload(labels=["modok:ready", "bug"])
+    event = adapter.normalize_event(payload, "issues")
+    assert event.data.labels == ("modok:ready", "bug")
+
+
 def test_gh_merged_pr_produces_fix():
     # @spec WH-GH-004
     from modok.webhook.adapters.github import GitHubAdapter

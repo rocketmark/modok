@@ -151,6 +151,7 @@ class GithubIngester:
                 status="open" if issue["state"] == "open" else "closed",
                 source_system="github",
                 ticket_kind=ticket_kind_from_labels(label_names),
+                labels=tuple(label_names),
             ),
         )
         await asyncio.to_thread(run_ingest_event, event, self._quine)

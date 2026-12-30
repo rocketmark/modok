@@ -57,6 +57,7 @@ class GitHubAdapter:
                     status=issue.get("state", "open"),
                     source_system="github",
                     ticket_kind=ticket_kind_from_labels(label_names),
+                    labels=tuple(label_names),
                 ),
             )
 
