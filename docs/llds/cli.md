@@ -318,7 +318,11 @@ src/modok/cli/
         _output.py     # shared graph-result helpers: require_quine(), collect_nodes(),
                         # dedup_nodes(), print_node() — used by recall.py and search.py
     config.py          # ModokConfig pydantic model, load(), path expansion
-    output.py          # stdout formatters: json_out(), tabular(), report_out()
+    output.py          # json_out() -- versioned CLI/JSON contract envelope,
+                        # see docs/llds/cli-json-contract.md. (tabular()/report_out()
+                        # were aspirational in this doc for some time but were never
+                        # built; each command still formats tabular output inline.
+                        # Corrected here during M1.0 rather than left overclaiming.)
     errors.py          # CliError(exit_code, message); caught in main and sys.exit'd
 ```
 
@@ -363,6 +367,7 @@ modok = "modok.cli.main:cli"
 - `docs/setup.md` — platform bootstrap (Quine, LLM backend, `modok` install)
 - `docs/project-setup.md` — expected per-project CLI invocations from a user perspective
 - `docs/high-level-design.md` — CLI/MCP component description
+- `docs/llds/cli-json-contract.md` — versioned JSON envelope for `retrieve`/`recall`, added M1.0
 - `docs/llds/ingestion-pipeline.md` — `run_ingestion` entry point
 - `docs/llds/diagnostic-retrieval-engine.md` — `retrieve` entry point
 - `docs/llds/quine-client.md` — `QuineClient`, `ping()`

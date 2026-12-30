@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import os
+
+import pytest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -797,6 +799,107 @@ def test_retrieve_success_prints_json_to_stdout(tmp_path):
     assert parsed["relevant_files"] == ["agent/src/shtp.c"]
 
 
+# @spec CLI-JSON-001
+def test_retrieve_success_json_includes_schema_version(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+
+    config_path = write_config(tmp_path / "config.toml")
+    runner = CliRunner()
+    packet = make_debug_packet()
+
+    async def fake_retrieve(*args, **kwargs):
+        return packet
+
+    with patch("modok.cli.config.CONFIG_PATH", config_path):
+        with patch("modok.cli.commands.retrieve.Registry"):
+            with patch("modok.cli.commands.retrieve.QuineClient") as mock_cls:
+                mock_cls.return_value.ping = AsyncMock(return_value=True)
+                mock_cls.return_value.query = AsyncMock(return_value=[["fake-id"]])
+                with patch("modok.cli.commands.retrieve.retrieve", side_effect=fake_retrieve):
+                    result = runner.invoke(
+                        cli,
+                        ["retrieve", "--project", "stagehand", "--ticket", "1842"],
+                    )
+
+    assert result.exit_code == 0
+    parsed = json.loads(result.output)
+    assert parsed["schema_version"] == 1
+    # schema_version is a sibling key, not a wrapper -- packet fields still at top level.
+    assert parsed["relevant_files"] == ["agent/src/shtp.c"]
+
+
+# @spec CLI-JSON-002
+def test_retrieve_stream_lines_include_schema_version(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+
+    config_path = write_config(tmp_path / "config.toml")
+    runner = CliRunner()
+    packet = make_debug_packet()
+
+    async def fake_retrieve(*args, on_progress=None, **kwargs):
+        if on_progress is not None:
+            on_progress("anchors", packet)
+        return packet
+
+    with patch("modok.cli.config.CONFIG_PATH", config_path):
+        with patch("modok.cli.commands.retrieve.Registry"):
+            with patch("modok.cli.commands.retrieve.QuineClient") as mock_cls:
+                mock_cls.return_value.ping = AsyncMock(return_value=True)
+                mock_cls.return_value.query = AsyncMock(return_value=[["fake-id"]])
+                with patch("modok.cli.commands.retrieve.retrieve", side_effect=fake_retrieve):
+                    result = runner.invoke(
+                        cli,
+                        [
+                            "retrieve",
+                            "--project",
+                            "stagehand",
+                            "--ticket",
+                            "1842",
+                            "--stream",
+                        ],
+                    )
+
+    assert result.exit_code == 0
+    lines = [json.loads(line) for line in result.output.strip().splitlines()]
+    assert len(lines) == 2
+    for line in lines:
+        assert line["schema_version"] == 1
+    assert lines[0]["step"] == "anchors"
+    assert lines[-1]["step"] == "complete"
+
+
+# @spec CLI-JSON-004
+def test_retrieve_error_path_writes_no_json_to_stdout(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+
+    config_path = write_config(tmp_path / "config.toml")
+    runner = CliRunner()
+
+    async def raise_not_found(*args, **kwargs):
+        raise DRENotFoundError("not found")
+
+    with patch("modok.cli.config.CONFIG_PATH", config_path):
+        with patch("modok.cli.commands.retrieve.Registry"):
+            with patch("modok.cli.commands.retrieve.QuineClient") as mock_cls:
+                mock_cls.return_value.ping = AsyncMock(return_value=True)
+                mock_cls.return_value.query = AsyncMock(return_value=[["fake-id"]])
+                with patch(
+                    "modok.cli.commands.retrieve.retrieve", side_effect=raise_not_found
+                ):
+                    result = runner.invoke(
+                        cli,
+                        ["retrieve", "--project", "stagehand", "--ticket", "1842"],
+                    )
+
+    assert result.exit_code == 1
+    assert "schema_version" not in result.output
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(result.output)
+
+
 # ---------------------------------------------------------------------------
 # modok recall
 # ---------------------------------------------------------------------------
@@ -934,6 +1037,41 @@ def test_recall_json_flag_outputs_json(tmp_path):
     assert result.exit_code == 0
     parsed = json.loads(result.output)
     assert isinstance(parsed, dict)
+
+
+# @spec CLI-JSON-003
+def test_recall_json_includes_schema_version(tmp_path):
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    result = _recall_with_results(
+        tmp_path,
+        runner,
+        feature_results=[
+            [
+                {
+                    "id": 1,
+                    "properties": {
+                        "node_type": "File",
+                        "project_slug": "stagehand",
+                        "repo_path": "agent/src/shtp.c",
+                    },
+                }
+            ]
+        ],
+        extra_args=["--json"],
+    )
+    assert result.exit_code == 0
+    parsed = json.loads(result.output)
+    assert parsed["schema_version"] == 1
+    assert parsed["project"] == "stagehand"
+
+
+# @spec CLI-JSON-005
+def test_cli_json_schema_version_constant_is_1():
+    from modok.cli.output import CLI_JSON_SCHEMA_VERSION
+
+    assert CLI_JSON_SCHEMA_VERSION == 1
 
 
 # @spec CLI-REC-005

@@ -4,12 +4,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 
 import click
 
 from modok.cli.config import ModokConfig
 from modok.cli.commands._output import collect_nodes, dedup_nodes, print_node, require_quine
+from modok.cli.output import json_out
 from modok.quine.client import QuineClient
 
 _FEATURE_CYPHER = """
@@ -64,7 +64,8 @@ def recall_cmd(
     unique = dedup_nodes(nodes)
 
     if as_json:
-        click.echo(json.dumps({"project": project, "nodes": unique}))
+        # @spec CLI-JSON-003
+        click.echo(json_out({"project": project, "nodes": unique}))
     else:
         _print_tabular(project, unique, feature=feature, module_slug=module_slug)
 
