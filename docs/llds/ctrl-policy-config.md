@@ -14,7 +14,9 @@ TOML, mirroring MODOK's own `~/.modok/config.toml` convention, at `~/.modok/cont
 
 ```toml
 [[projects]]
-repo = "rocketmark/stagehand"
+project_slug = "stagehand"              # MUST match modok's own --project slug --
+                                         # this is how a journal entry resolves to a policy
+repo = "rocketmark/stagehand"           # GitHub "owner/name", for API calls and admission keys
 trigger_label = "modok:ready"          # default if omitted
 approved_operators = ["alice", "bob"]   # GitHub logins, human operators only
 allowed_branch = "main"                 # default if omitted
@@ -22,7 +24,9 @@ cloud_permitted = false                 # default if omitted
 execution_budget_seconds = 1800          # optional; None = no explicit cap at this layer
 ```
 
-Multiple `[[projects]]` entries enroll multiple repos. A repo not present in this file is not enrolled — no run is ever authorized against it, independent of anything else being true.
+Multiple `[[projects]]` entries enroll multiple projects. A `project_slug` not present in this file is not enrolled — no run is ever authorized against it, independent of anything else being true.
+
+**`project_slug` is the lookup key, not `repo` (CTRL-POLICY-008, corrected while building M1.2b).** The event journal (M1.2a) is keyed by `modok events --project <slug>` — the diagnostic plane's own project namespace. The Candidate-Event Consumer (M1.2b) reads a journal entry carrying only `project_slug`, and must resolve a policy from that alone before it can even check the trigger label. The first version of this LLD keyed `PolicyConfig` by `repo`, with no field recording `project_slug` at all — there was no way to go from "a journal entry for project X" to "the policy that governs X." `repo` remains a field on `ProjectPolicy` (GitHub API calls and admission keys both need it), just not the lookup key.
 
 ## Module Layout
 
@@ -43,6 +47,7 @@ class ActorType(str, Enum):
 
 @dataclass(frozen=True)
 class ProjectPolicy:
+    project_slug: str   # primary key -- see note above
     repo: str
     trigger_label: str = "modok:ready"
     approved_operators: frozenset[str] = frozenset()
@@ -51,8 +56,8 @@ class ProjectPolicy:
     execution_budget_seconds: int | None = None
 
 class PolicyConfig:
-    projects: dict[str, ProjectPolicy]  # keyed by repo "owner/name"
-    def project(self, repo: str) -> ProjectPolicy | None: ...
+    projects: dict[str, ProjectPolicy]  # keyed by project_slug
+    def project(self, project_slug: str) -> ProjectPolicy | None: ...
 
 def is_authorized_actor(actor_login: str, actor_type: ActorType, policy: ProjectPolicy) -> bool:
     """CTRL-POLICY-004 / CTRL-PROP-005: actor type is checked first and unconditionally.

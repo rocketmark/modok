@@ -13,6 +13,7 @@ from modok_controller.policy import ActorType, PolicyConfig, is_authorized_actor
 
 MINIMAL_POLICY = """\
 [[projects]]
+project_slug = "stagehand"
 repo = "rocketmark/stagehand"
 trigger_label = "modok:ready"
 approved_operators = ["alice", "bob"]
@@ -23,6 +24,7 @@ execution_budget_seconds = 1800
 
 DEFAULTS_POLICY = """\
 [[projects]]
+project_slug = "stagehand"
 repo = "rocketmark/stagehand"
 approved_operators = ["alice"]
 """
@@ -46,9 +48,20 @@ def test_policy_loads_from_expanded_path(tmp_path, monkeypatch):
 
     config = PolicyConfig.load()
 
-    policy = config.project("rocketmark/stagehand")
+    policy = config.project("stagehand")
     assert policy is not None
     assert policy.repo == "rocketmark/stagehand"
+
+
+# @spec CTRL-POLICY-002, CTRL-POLICY-008
+def test_policy_lookup_is_by_project_slug_not_repo(tmp_path, monkeypatch):
+    policy_path = write_policy(tmp_path / "policy.toml", MINIMAL_POLICY)
+    monkeypatch.setattr("modok_controller.policy.POLICY_PATH", policy_path)
+
+    config = PolicyConfig.load()
+
+    assert config.project("rocketmark/stagehand") is None  # repo is not the lookup key
+    assert config.project("stagehand") is not None
 
 
 # @spec CTRL-POLICY-002
@@ -58,7 +71,7 @@ def test_unenrolled_repo_returns_none(tmp_path, monkeypatch):
 
     config = PolicyConfig.load()
 
-    assert config.project("someone-else/unrelated-repo") is None
+    assert config.project("someone-else-unrelated-project") is None
 
 
 # @spec CTRL-POLICY-003
@@ -67,7 +80,7 @@ def test_omitted_fields_apply_documented_defaults(tmp_path, monkeypatch):
     monkeypatch.setattr("modok_controller.policy.POLICY_PATH", policy_path)
 
     config = PolicyConfig.load()
-    policy = config.project("rocketmark/stagehand")
+    policy = config.project("stagehand")
 
     assert policy is not None
     assert policy.trigger_label == "modok:ready"
@@ -84,7 +97,7 @@ def test_omitted_fields_apply_documented_defaults(tmp_path, monkeypatch):
 def _policy(approved=("alice", "bob")):
     from modok_controller.policy import ProjectPolicy
 
-    return ProjectPolicy(repo="rocketmark/stagehand", approved_operators=frozenset(approved))
+    return ProjectPolicy(project_slug="stagehand", repo="rocketmark/stagehand", approved_operators=frozenset(approved))
 
 
 # @spec CTRL-POLICY-004
@@ -125,5 +138,5 @@ def test_non_human_never_authorized_regardless_of_allowlist_contents(
 ):
     from modok_controller.policy import ProjectPolicy
 
-    policy = ProjectPolicy(repo="x/y", approved_operators=frozenset(allowlist))
+    policy = ProjectPolicy(project_slug="x", repo="x/y", approved_operators=frozenset(allowlist))
     assert is_authorized_actor(actor_login, actor_type, policy) is False

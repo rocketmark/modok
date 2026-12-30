@@ -18,8 +18,9 @@ See `docs/testing-standard.md` for full definitions.
 ## Project Enrollment
 
 - [x] **CTRL-POLICY-001** [U]: The system shall load project enrollment from `~/.modok/controller/policy.toml`, expanding `~` via `Path.expanduser()`.
-- [x] **CTRL-POLICY-002** [U]: A repository not present as a `[[projects]]` entry in the policy config shall have no `ProjectPolicy` returned for it; `PolicyConfig.project(repo)` shall return `None` for an unenrolled repo.
+- [x] **CTRL-POLICY-002** [U]: A `project_slug` not present as a `[[projects]]` entry in the policy config shall have no `ProjectPolicy` returned for it; `PolicyConfig.project(project_slug)` shall return `None` for an unenrolled project.
 - [x] **CTRL-POLICY-003** [U]: When a `[[projects]]` entry omits `trigger_label`, `allowed_branch`, `cloud_permitted`, or `execution_budget_seconds`, the system shall apply the documented defaults (`"modok:ready"`, `"main"`, `False`, `None` respectively) rather than raising a validation error.
+- [x] **CTRL-POLICY-008** [U]: `PolicyConfig` shall be keyed and looked up by `project_slug` (matching the diagnostic plane's `modok events --project <slug>` identifier), not by `repo` — a `[[projects]]` entry's `repo` field is carried on `ProjectPolicy` for GitHub API/admission-key purposes but is never the lookup key. **Correction, found while building M1.2b**: the first version of this spec (and `ProjectPolicy`) keyed and looked up by `repo`, with no way to resolve a journal entry's `project_slug` to a policy at all — corrected here rather than carried forward as a latent gap.
 
 ---
 

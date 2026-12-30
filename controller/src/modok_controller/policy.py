@@ -26,6 +26,14 @@ class ActorType(str, Enum):
 
 @dataclass(frozen=True)
 class ProjectPolicy:
+    # project_slug is the primary key (CTRL-POLICY-008): it is what connects
+    # this policy to the diagnostic plane's event journal, which is keyed by
+    # `modok events --project <slug>`, not by repo. repo ("owner/name") is a
+    # separate field, needed for GitHub API calls and admission keys, but is
+    # not how policy is looked up -- found as a real gap while building
+    # M1.2b, which needs to resolve a journal entry's project_slug to a
+    # policy before it can even ask "is the trigger label present."
+    project_slug: str
     repo: str
     trigger_label: str = "modok:ready"
     approved_operators: frozenset[str] = field(default_factory=frozenset)
@@ -36,7 +44,7 @@ class ProjectPolicy:
 
 @dataclass(frozen=True)
 class PolicyConfig:
-    projects: dict[str, ProjectPolicy]
+    projects: dict[str, ProjectPolicy]  # keyed by project_slug
 
     @classmethod
     def load(cls, path: Path | None = None) -> PolicyConfig:
@@ -50,6 +58,7 @@ class PolicyConfig:
             # @spec CTRL-POLICY-003 -- defaults applied via ProjectPolicy's own
             # field defaults; only keys present in the TOML entry are passed.
             policy = ProjectPolicy(
+                project_slug=entry["project_slug"],
                 repo=entry["repo"],
                 trigger_label=entry.get("trigger_label", "modok:ready"),
                 approved_operators=frozenset(entry.get("approved_operators", [])),
@@ -57,13 +66,13 @@ class PolicyConfig:
                 cloud_permitted=entry.get("cloud_permitted", False),
                 execution_budget_seconds=entry.get("execution_budget_seconds"),
             )
-            projects[policy.repo] = policy
+            projects[policy.project_slug] = policy
 
         return cls(projects=projects)
 
-    def project(self, repo: str) -> ProjectPolicy | None:
-        # @spec CTRL-POLICY-002
-        return self.projects.get(repo)
+    def project(self, project_slug: str) -> ProjectPolicy | None:
+        # @spec CTRL-POLICY-002, CTRL-POLICY-008
+        return self.projects.get(project_slug)
 
 
 def is_authorized_actor(actor_login: str, actor_type: ActorType, policy: ProjectPolicy) -> bool:
