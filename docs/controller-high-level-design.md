@@ -14,14 +14,17 @@ A human can authorize a small, well-scoped engineering change on an enrolled rep
 
 Deterministic controller, probabilistic workers. The controller owns every decision about *whether* and *how* something executes; models (local via oMLX, or cloud workers added later) only ever propose plans and patches, which the controller validates before anything is applied to a real worktree. This mirrors `MODOK-Evolution-Plan.md` §1's design invariants directly.
 
-Four disciplines, each resolved by an ADR so this HLD states the decision once rather than re-arguing it:
+Six disciplines, each resolved by an ADR so this HLD states the decision once rather than re-arguing it:
 
 - **Durable run state** — SQLite, not Quine, not Beads yet (`docs/adr/0003-sqlite-run-state.md`).
-- **Event handoff from the diagnostic plane** — a durable, idempotent candidate-event table; detection and authorization are separate steps (`docs/adr/0004-event-handoff-and-authorization.md`).
-- **GitHub reporting** — the controller is the sole writer of execution-run comments; the diagnostic plane's existing comments are untouched (`docs/adr/0005-github-reporting-split.md`).
-- **Resource sharing** — Quine and the oMLX server are external, never-restarted dependencies; one worker in flight at a time through M7 (`docs/adr/0006-resource-governance.md`).
+- **Event handoff from the diagnostic plane** — a durable, diagnostic-plane-owned event journal, consumed through a persistent cursor into an idempotent candidate-event table; detection and authorization are separate steps (`docs/adr/0004`, `0008`, `0009`).
+- **GitHub reporting** — the controller is the sole writer of execution-run comments, under stable external identifiers reconciled before every retry; the diagnostic plane's existing comments are untouched (`docs/adr/0005`, `0010`).
+- **Resource sharing** — Quine and the oMLX server are external, never-restarted dependencies; the controller caps itself at one worker in flight through M7, and the diagnostic plane's own independent oMLX usage is a measured, not assumed-away, contention risk (`docs/adr/0006`, `0011`).
+- **LLM gateway reuse without breaking plane separation** — the controller reuses the diagnostic plane's actual gateway implementation through a new CLI/JSON command, never through a direct import (`docs/adr/0011`).
 
-Everything the controller stores is a pointer back to Git, GitHub, or an already-validated MODOK fact — never a transcript or a duplicate of repository content (`docs/adr/0007-pointer-first-execution-plane.md`).
+Everything *durable* the controller stores is a pointer back to Git, GitHub, or an already-validated MODOK fact — never a transcript or a duplicate of repository content. Transient work packets are a different, bounded-content object with their own lifecycle (`docs/adr/0007-pointer-first-execution-plane.md`).
+
+Critical invariants for all of the above are identified in `docs/controller-property-register.md` (MAPS property-discovery pass, M0-scoped).
 
 ## Target Users
 
@@ -62,27 +65,38 @@ Everything the controller stores is a pointer back to Git, GitHub, or an already
                                     ▼
                     ┌───────────────────────────────┐
                     │   Diagnostic Memory plane      │   docs/high-level-design.md
-                    │   (Quine graph, standing       │   — entirely unaffected by
-                    │    queries, DRE, LLM gateway)  │   anything below this line
+                    │   (Quine graph, standing       │   — unaffected below this
+                    │    queries, DRE, LLM gateway)  │   line, except for owning
+                    │                                 │   the new Event Journal
+                    │        Event Journal (NEW)      │   (ADR-0008) — small,
+                    │   durable, append-only SQLite   │   mechanical, additive;
+                    │   table; journal_seq per row;   │   see Major Components
+                    │   written before the matching   │
+                    │   poll-cycle cursor advances     │
                     └───────────────┬─────────────────┘
-                                    │ read-only, via `modok <cmd> --json`
-                                    │ subprocess (ADR-0002)
+                                    │ read via `modok events --since-cursor N --json`
+                                    │ and `modok <cmd> --json` generally (ADR-0002)
                                     │
    ┌────────────────────────────────┼─────────────────────────────────────┐
    │  MODOK Controller plane         │   docs/controller-high-level-design.md (this doc)
    │                                 ▼                                      │
-   │                    Candidate-Event Adapter                            │
-   │          (mechanical; same IngestEvent stream, read-only;             │
-   │           excludes events authored by the controller's own            │
-   │           bot identity — ADR-0004)                                    │
+   │                 Candidate-Event Consumer                              │
+   │      (persistent cursor over the journal — efficiency only;           │
+   │       correctness comes from the UNIQUE constraint below —            │
+   │       excludes events authored by the controller's own bot            │
+   │       identity; falls back to a reconciliation sweep if the           │
+   │       journal shows a gap — ADR-0008)                                 │
    │                                 │                                      │
    │                                 ▼                                      │
    │              SQLite: candidate_events (admission_key UNIQUE)          │
    │                                 │                                      │
    │                                 ▼                                      │
-   │                    Authorization Check                                │
-   │        (allowed repo, allowed actor, allowed branch, label            │
-   │         present, actor ≠ controller identity — policy, can reject)    │
+   │           Authorization Gate — checked TWICE (ADR-0009)               │
+   │   (1) RECEIVED→AUTHORIZED: allowed repo/actor/branch, label present,  │
+   │       actor ≠ controller identity; records issue_author vs           │
+   │       authorizing_actor + pinned revision, never conflated           │
+   │   (2) AUTHORIZED→EXECUTING: re-check label is still present           │
+   │       against LIVE GitHub state (revocation / staleness)              │
    │                                 │                                      │
    │                                 ▼                                      │
    │              SQLite: runs (RECEIVED → AUTHORIZED → ... )              │
@@ -91,10 +105,16 @@ Everything the controller stores is a pointer back to Git, GitHub, or an already
    │           ┌─────────────────────┼─────────────────────┐              │
    │           ▼                                            ▼              │
    │   Deterministic capabilities                   Worker adapters        │
-   │   (Git, LID/CLI-JSON reads,                     (oMLX via existing    │
-   │    tests, validators — M2)                       LLM gateway — M4;    │
-   │           │                                       cloud workers — M5) │
+   │   (Git, LID/CLI-JSON reads,                     (oMLX via            │
+   │    tests, validators — M2)                       `modok llm-complete │
+   │           │                                       --json`, ADR-0011; │
+   │           │                                       cloud workers — M5)│
    │           └─────────────────────┬─────────────────────┘              │
+   │                                 ▼                                      │
+   │              Transient work packet (bounded source content           │
+   │               permitted here — ADR-0007; never persisted as          │
+   │               content in the run ledger above)                        │
+   │                                 │                                      │
    │                                 ▼                                      │
    │                   Isolated worktree + proposed patch                  │
    │                                 │                                      │
@@ -102,7 +122,9 @@ Everything the controller stores is a pointer back to Git, GitHub, or an already
    │                    Verification + policy gates                       │
    │                                 │                                      │
    │                                 ▼                                      │
-   │              GitHub Reporter (controller's own bot identity)          │
+   │     GitHub Reporter (controller's own bot identity) — checks for      │
+   │     its own stable marker on GitHub BEFORE every post/retry; blocks   │
+   │     rather than guesses if that check itself is uncertain (ADR-0010)  │
    │        acknowledgement / status / blocker / completion / PR link      │
    │                   (ADR-0005 — never the diagnostic plane's            │
    │                    "triggered"/"results" comments)                    │
@@ -111,53 +133,65 @@ Everything the controller stores is a pointer back to Git, GitHub, or an already
 
 ### Major components
 
-**Candidate-Event Adapter** — a small, mechanical, read-only subscriber of the diagnostic plane's already-normalized GitHub event stream. Writes one row per `(repo, issue, revision)` admission key to its own SQLite table, idempotently. Does not authorize anything. *Where this adapter's code physically lives — as a subscriber inside the controller package, vs. a minimal new emission point added to `src/modok/` — is explicitly not decided by this HLD; see Outstanding Questions in the M0 review.*
+**Event Journal** *(new on PR review — lives in `src/modok/`, diagnostic plane)* — a small, durable, append-only SQLite table, separate from Quine and from the controller's run ledger, written transactionally before the matching GitHub poll-cycle resource-type cursor advances. Exposed read-only through `modok events --project <slug> --since-cursor <N> --json`. This is the one piece of new code the diagnostic plane gains from this entire architecture — mechanical and purely additive, the same scale of change as Continuous CI Ingestion was to the GitHub poller (`docs/adr/0008-durable-event-journal.md`).
 
-**Authorization Gate** — the only place a candidate event becomes a run. Evaluates project enrollment, triggering label, approved actor/author, allowed branch, and explicit exclusion of the controller's own bot identity (self-trigger prevention). Policy configuration (allowed repos, label name, approved actors) is operator-set data, not inferred.
+**Candidate-Event Consumer** — lives in the controller. Maintains a persistent cursor (`journal_seq` watermark) over the Event Journal for efficiency; correctness comes from the `UNIQUE` constraint on `admission_key` in its own `candidate_events` table, not from the cursor being exactly right — replaying any range, including an already-processed one, is always safe. Falls back to a bounded reconciliation sweep (reusing the same fast-path-plus-sweep-backstop shape the diagnostic plane already uses for File/Root-Cause Escalation) if the journal shows a gap past its retention floor. Excludes events authored by the controller's own bot identity (self-trigger prevention).
 
-**Run Ledger** — the SQLite database from `docs/adr/0003-sqlite-run-state.md`. Owns the state machine from `MODOK-Evolution-Plan.md` §4 (`RECEIVED → AUTHORIZED → PLANNING → READY → EXECUTING → VERIFYING → REVIEW_READY → COMPLETED`, with `REJECTED` / `BLOCKED` / `RETRY_WAIT` / `ESCALATED` / `FAILED` / `CANCELLED` branches), leases, retry counters, and durable publication keys for GitHub comments.
+**Authorization Gate** — checked at two points, not one (`docs/adr/0009-revision-specific-authorization.md`). First at `RECEIVED → AUTHORIZED`: evaluates project enrollment, triggering label, approved actor, allowed branch; records `issue_author` and `authorizing_actor` as distinct fields, plus `authorization_evidence` (a pointer to the specific GitHub authorizing event) and a pinned issue-content revision. Second, again, at `AUTHORIZED → EXECUTING`: re-validates the label is still present against *live* GitHub state immediately before anything consequential happens — this is what makes revocation and staleness handling real rather than a one-time check. Policy configuration (allowed repos, label name, approved actors, self-authorization permitted or not) is operator-set data, not inferred.
+
+**Run Ledger** — the SQLite database from `docs/adr/0003-sqlite-run-state.md`. Owns the state machine from `MODOK-Evolution-Plan.md` §4 (`RECEIVED → AUTHORIZED → PLANNING → READY → EXECUTING → VERIFYING → REVIEW_READY → COMPLETED`, with `REJECTED` / `BLOCKED` / `RETRY_WAIT` / `ESCALATED` / `FAILED` / `CANCELLED` branches), leases, retry counters, authorization provenance fields (above), and durable publication keys for GitHub comments. Backup/retention/replay-safety specified in ADR-0003's addendum.
 
 **Capability Registry** (M2 scope; named here for completeness of the diagram, not specified in depth in this HLD) — versioned, statically-registered deterministic operations: repo/revision identity, git diff/history, LID arrow resolution via the CLI/JSON boundary, bounded text search, worktree management, test/lint/build runners. No capability is sourced from issue text or model output at registration time.
 
-**Worker Adapters** — M4 (oMLX, via MODOK's existing LLM gateway, reused rather than replaced per the earlier agreement) and M5 (cloud workers, separately gated on verifying non-interactive invocation and usage policy). Workers propose; they never execute arbitrary commands or gain permissions for themselves.
+**Worker Adapters** — M4 (oMLX, via a new `modok llm-complete --json` CLI command that wraps the diagnostic plane's existing gateway implementation rather than importing it — `docs/adr/0011`) and M5 (cloud workers, separately gated on verifying non-interactive invocation and usage policy). Workers propose; they never execute arbitrary commands or gain permissions for themselves. Workers consume **transient work packets**, which may legitimately contain bounded source content (ADR-0007) — distinct from the Run Ledger, which never does.
 
-**GitHub Reporter** — the controller's sole channel for execution-run comments, under its own bot identity, keyed by run id + milestone so retries never duplicate a comment (`docs/adr/0005-github-reporting-split.md`).
+**GitHub Reporter** — the controller's sole channel for execution-run comments, under its own bot identity, embedding a stable content-based marker and checking GitHub for that marker before every post or retry — never trusting its own local record alone to mean "this happened" (`docs/adr/0010-github-publication-reconciliation.md`). Blocks rather than guesses if that check is itself uncertain.
 
-### CLI/JSON contract (ADR-0002) — what this HLD requires of it
+### CLI/JSON contract (ADR-0002, ADR-0011) — what this HLD requires of it
 
-This plane depends on `retrieve --json` and `recall --json` behaving as a *versioned* contract from here on, not an internal convenience:
+This plane depends on `retrieve --json`, `recall --json`, the new `events --json` (ADR-0008), and the new `llm-complete --json` (ADR-0011) all behaving as a *versioned* contract from here on, not an internal convenience:
 
-- Each JSON payload carries an explicit schema/version marker (new requirement — currently absent; to be added as part of closing this gap, not assumed to already exist).
+- Each JSON payload carries an explicit schema/version marker (new requirement — currently absent on the existing two commands; to be added as part of closing this gap, not assumed to already exist).
 - A non-zero exit code or malformed JSON is a capability failure the controller must handle explicitly (retry per policy, or `BLOCKED`), never silently ignored.
 - A call that exceeds a controller-configured timeout is killed and treated as a failure, not left to hang a run's lease indefinitely.
 - Backward compatibility: a minor schema addition (new optional field) must not break the controller; a breaking change requires a version bump the controller can detect and refuse rather than misparse.
 
-This becomes its own small EARS spec family (`CLI-JSON-*`) rather than being assumed — see the LID structure proposal in the M0 review.
+This becomes its own small EARS spec family (`CLI-JSON-*`) rather than being assumed — see the LID structure proposal in the M0 review (now applied to `CLAUDE.md`).
+
+### Pilot and rollout sequencing
+
+`stagehand` is confirmed as the eventual pilot project (already enrolled, already the diagnostic HLD's stated first target) — but it is not the *first* thing the controller runs against. Before any authorized run ever touches a real enrolled repository, the full state machine (event journal → candidate consumer → authorization gate, both checks → run ledger → a no-op capability → GitHub Reporter against a disposable fixture repo) must be exercised end-to-end against an isolated, synthetic fixture — not `stagehand`, not any real project — with zero risk to real repository state or real GitHub issues. This is M1.4 (the deterministic no-op run) and M2's gate ("a synthetic deterministic change can be tested in an isolated fixture worktree") read together as an explicit sequencing requirement, not two independent checkboxes: fixture-based proof of the mechanism comes first, `stagehand` comes after, and a real worker-driven change (M4) comes only once both have passed.
 
 ## Key Design Decisions
 
 1. **Separate plane, separate process, same repo.** See `docs/adr/0001-controller-plane-separation.md`.
 2. **CLI/JSON over MCP for now.** See `docs/adr/0002-cli-json-service-boundary.md`.
-3. **SQLite over Beads/Quine for run state.** See `docs/adr/0003-sqlite-run-state.md`.
+3. **SQLite over Beads/Quine for run state**, with explicit backup/retention/replay-safety. See `docs/adr/0003-sqlite-run-state.md`.
 4. **Detection and authorization are separate steps, connected by a durable idempotent table.** See `docs/adr/0004-event-handoff-and-authorization.md`.
 5. **Disjoint GitHub comment ownership per plane.** See `docs/adr/0005-github-reporting-split.md`.
 6. **No numeric resource caps until measured; one worker in flight at a time until then.** See `docs/adr/0006-resource-governance.md`.
-7. **Pointers only, never transcripts, in durable state.** See `docs/adr/0007-pointer-first-execution-plane.md`.
-8. **Challenge complexity; prefer deterministic mechanisms over LLM calls.** Every decision above picks the mechanical option (idempotent `INSERT ... ON CONFLICT`, a SQLite lease, a label-and-actor policy check) over an LLM-mediated one wherever a deterministic mechanism fully solves the problem. LLM calls enter only at the worker-adapter boundary (M4+), proposing patches the controller still validates mechanically — consistent with MODOK's own "LLM output is a proposal" invariant, extended to this plane.
+7. **Pointers only in durable state; bounded source content permitted only in transient work packets.** See `docs/adr/0007-pointer-first-execution-plane.md`.
+8. **Challenge complexity; prefer deterministic mechanisms over LLM calls.** Every decision above picks the mechanical option (idempotent `INSERT ... ON CONFLICT`, a SQLite lease, a label-and-actor policy check, a content-marker reconciliation check) over an LLM-mediated one wherever a deterministic mechanism fully solves the problem. LLM calls enter only at the worker-adapter boundary (M4+), proposing patches the controller still validates mechanically — consistent with MODOK's own "LLM output is a proposal" invariant, extended to this plane.
+9. **Event detection must be durable, not merely idempotent.** An in-memory subscription to an already-normalized event stream is not sufficient — the diagnostic plane now owns a durable, append-only journal, with the controller's cursor serving efficiency only, never correctness. See `docs/adr/0008-durable-event-journal.md`.
+10. **Authorization is actor-attributed, revision-pinned, and re-checked before execution, not just at intake.** See `docs/adr/0009-revision-specific-authorization.md`.
+11. **A local SQLite publication key alone cannot guarantee an external side effect happened exactly once.** Stable content-based identifiers plus reconciliation-before-retry close that gap. See `docs/adr/0010-github-publication-reconciliation.md`.
+12. **Gateway reuse happens through the CLI boundary, not a direct import** — and cross-plane oMLX contention is a measured, not assumed, risk. See `docs/adr/0011-llm-gateway-reuse-and-cross-plane-resource-contention.md`.
 
 ## Success Metrics
 
-Mirrors the Goals section as falsifiable claims, in the same style as the diagnostic plane's existing Success Metrics:
+Mirrors the Goals section as falsifiable claims, in the same style as the diagnostic plane's existing Success Metrics. The full set of critical invariants is tracked in `docs/controller-property-register.md`; the following are the headline, human-readable versions:
 
 - A crash or restart mid-run resumes from the last committed state transition or reports `BLOCKED` for reconciliation — never silently retries a side effect already performed — falsified by any duplicate commit, comment, or PR across a controlled crash/restart test.
-- Duplicate or out-of-order delivery of the same GitHub event produces exactly one row in `candidate_events` and at most one run — falsified by any test that produces two runs from one admission key.
-- An unauthorized issue (wrong repo, wrong actor, missing label) produces no run and no GitHub comment from the controller — falsified by any observed authorization bypass.
-- Disabling or killing the controller process entirely leaves the diagnostic plane's existing test suite and a live standing-query fixture passing unchanged — falsified by any diagnostic-plane regression attributable to the controller's presence or absence.
-- The controller's SQLite store, inspected directly, contains no full ticket body, file content, or model transcript — only pointers and status — falsified by finding any such content during a review of the schema or a live database.
+- Duplicate or out-of-order delivery of the same GitHub event, including a replay of the event journal from an arbitrary earlier cursor, produces exactly one row in `candidate_events` and at most one run — falsified by any test that produces two runs from one admission key (CTRL-PROP-001–003).
+- An unauthorized issue (wrong repo, wrong actor, missing label) produces no run and no GitHub comment from the controller; a revoked label (removed before the `EXECUTING` check) halts the run before anything consequential happens — falsified by any observed authorization bypass or by any run that executes after its authorization was withdrawn (CTRL-PROP-005–006).
+- A GitHub comment or PR is never created twice for the same `(run_id, milestone)`, including across a crash that occurs after the GitHub API call succeeds but before the local record commits — falsified by any duplicate found during a crash-after-send injection test (CTRL-PROP-007).
+- Disabling or killing the controller process entirely leaves the diagnostic plane's existing test suite and a live standing-query fixture passing unchanged — falsified by any diagnostic-plane regression attributable to the controller's presence, absence, or the new Event Journal writer specifically (CTRL-PROP-009).
+- The controller's run ledger, inspected directly, contains no full ticket body, file content, or model transcript — only pointers and status; a transient work packet, inspected *during* a run, legitimately does contain bounded source content and this is not a violation — falsified by finding durable content in the ledger, or by a packet's construction not being traceable back to a pointer.
 
 ## References
 
-- `docs/high-level-design.md` — the Diagnostic Memory plane this plane depends on
+- `docs/high-level-design.md` — the Diagnostic Memory plane this plane depends on, and the new owner of the Event Journal
 - `docs/adr/` — every decision this HLD cites
+- `docs/controller-property-register.md` — critical invariants (MAPS property-discovery pass)
 - `MODOK-Evolution-Plan.md` — the roadmap this HLD's M1+ scope is drawn from
 - `docs/llds/mcp-server.md` — the deferred alternative service boundary

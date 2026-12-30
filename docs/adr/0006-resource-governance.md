@@ -2,6 +2,7 @@
 
 Status: Accepted
 Date: 2026-12-30
+Amended by: `0011-llm-gateway-reuse-and-cross-plane-resource-contention.md` (this ADR did not originally account for the diagnostic plane's own, already-live oMLX usage contending with the controller's — see 0011)
 
 ## Context
 

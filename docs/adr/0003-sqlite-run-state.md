@@ -21,3 +21,11 @@ A SQLite database owned by the controller (e.g. `~/.modok/controller/run_state.d
 ## Consequences
 
 Durable run state lives entirely outside Quine — the diagnostic graph is never a dependency for execution correctness (the diagnostic plane keeps working if the controller's database is corrupted or missing, and vice versa). Revisit Beads specifically if M7-or-later work introduces genuinely distributed multi-agent task creation across machines or branches — that is the scenario its design actually pays for.
+
+## Backup, retention, and replay-safety (added on PR review, 2026-12-30)
+
+Location confirmed as `~/.modok/controller/run_state.db`, approved alongside `controller/`'s own `pyproject.toml` (ADR-0001) and the `CTRL-*`/`CLI-JSON-*` namespaces.
+
+- **Backup.** A file-based snapshot copy (`cp`/`sqlite3 .backup`), not a replication system — consistent with this project's "no operational overhead for a single-user tool" ethos elsewhere (Quine's own JAR-not-cluster rationale, HLD §1). A snapshot is taken explicitly before any schema migration, mirroring the Evolution Plan M3.3's existing "back up before any destructive migration" rule for Quine. No continuous replication is proposed at this scale.
+- **Retention.** No automatic deletion of run records. Volumes are low (sequential, single-controller execution through at least M7) and storage is cheap; building pruning infrastructure for a problem not yet observed would itself be the kind of unnecessary complexity this review asked to be challenged. Revisit if volume ever makes this file large enough to matter, with evidence, not in advance of it.
+- **Replay-safety.** As stated in ADR-0008: the `UNIQUE` constraint on `admission_key`, not the consumer's cursor position, is what guarantees replaying any range of upstream events — including already-processed ranges, including a cursor reset to zero — produces no duplicate run. The cursor is an efficiency optimization only. This must hold under every transaction in this database, not just the common case.

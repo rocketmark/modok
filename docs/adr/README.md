@@ -12,4 +12,8 @@ Numbered, append-only. A decision is never edited in place once accepted — if 
 | [0004](0004-event-handoff-and-authorization.md) | Event handoff contract — durable, idempotent, authorization separated from detection | Accepted |
 | [0005](0005-github-reporting-split.md) | GitHub reporting authority split between planes | Accepted |
 | [0006](0006-resource-governance.md) | Resource governance under the shared 24 GB unified-memory budget | Accepted |
-| [0007](0007-pointer-first-execution-plane.md) | Pointer-first memory discipline extends to the execution plane | Accepted |
+| [0007](0007-pointer-first-execution-plane.md) | Pointer-first memory discipline extends to the execution plane | Accepted (clarified 2026-12-30: ledger vs. transient work packets) |
+| [0008](0008-durable-event-journal.md) | Durable, diagnostic-plane-owned event journal (amends 0004) | Accepted |
+| [0009](0009-revision-specific-authorization.md) | Revision-specific, actor-attributed authorization (amends 0004) | Accepted |
+| [0010](0010-github-publication-reconciliation.md) | GitHub publication exactly-once semantics via reconciliation (amends 0005) | Accepted |
+| [0011](0011-llm-gateway-reuse-and-cross-plane-resource-contention.md) | LLM gateway reuse via CLI/JSON; cross-plane oMLX contention (amends 0002, 0006) | Accepted |

@@ -2,6 +2,7 @@
 
 Status: Accepted
 Date: 2026-12-30
+Amended by: `0008-durable-event-journal.md` (the in-memory-subscriber framing in the Decision below understated durability — see 0008), `0009-revision-specific-authorization.md` (the authorization check below is under-specified on actor attribution, revision pinning, and revocation — see 0009)
 
 ## Context
 
@@ -22,4 +23,4 @@ Two independent processes (the diagnostic plane's existing GitHub poll/webhook p
 
 ## Consequences
 
-The diagnostic plane's ingestion and standing-query code is untouched by this decision — it does not know the controller exists. The only new code this implies on the diagnostic-plane side of the boundary is one small, mechanical translation from already-normalized `IngestEvent`s to candidate-event rows — **where that adapter physically lives (inside the controller package as a read-only subscriber of MODOK's poll output, vs. a small addition to `src/modok/`) is an open question**, not resolved by this ADR; see the M0 review's Outstanding Questions.
+The diagnostic plane's ingestion and standing-query code is untouched by this decision — it does not know the controller exists. The only new code this implies on the diagnostic-plane side of the boundary is one small, mechanical translation from already-normalized `IngestEvent`s to candidate-event rows. ~~Where that adapter physically lives is an open question.~~ **Resolved by ADR-0008**: the durable journal (producer) lives in `src/modok/`; the candidate-event table (consumer) stays in the controller, reading the journal through the CLI boundary rather than an in-memory subscription.

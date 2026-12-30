@@ -2,6 +2,7 @@
 
 Status: Accepted
 Date: 2026-12-30
+Amended by: `0011-llm-gateway-reuse-and-cross-plane-resource-contention.md` (extends this boundary to cover LLM gateway reuse, not only retrieve/recall/events)
 
 ## Context
 

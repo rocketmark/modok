@@ -2,6 +2,7 @@
 
 Status: Accepted
 Date: 2026-12-30
+Amended by: `0010-github-publication-reconciliation.md` (this ADR's "durable publication key" claim is insufficient alone to guarantee exactly-once external side effects — see 0010 for the reconciliation mechanism that actually closes the gap)
 
 ## Context
 
