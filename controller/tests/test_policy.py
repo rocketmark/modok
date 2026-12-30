@@ -1,0 +1,129 @@
+"""Tests for modok_controller.policy -- project enrollment and authorization policy.
+Written before implementation (Phase 5). Each test cites its EARS spec via @spec.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from hypothesis import given
+from hypothesis import strategies as st
+
+from modok_controller.policy import ActorType, PolicyConfig, is_authorized_actor
+
+MINIMAL_POLICY = """\
+[[projects]]
+repo = "rocketmark/stagehand"
+trigger_label = "modok:ready"
+approved_operators = ["alice", "bob"]
+allowed_branch = "main"
+cloud_permitted = false
+execution_budget_seconds = 1800
+"""
+
+DEFAULTS_POLICY = """\
+[[projects]]
+repo = "rocketmark/stagehand"
+approved_operators = ["alice"]
+"""
+
+
+def write_policy(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Project enrollment
+# ---------------------------------------------------------------------------
+
+
+# @spec CTRL-POLICY-001
+def test_policy_loads_from_expanded_path(tmp_path, monkeypatch):
+    policy_path = write_policy(tmp_path / "policy.toml", MINIMAL_POLICY)
+    monkeypatch.setattr("modok_controller.policy.POLICY_PATH", policy_path)
+
+    config = PolicyConfig.load()
+
+    policy = config.project("rocketmark/stagehand")
+    assert policy is not None
+    assert policy.repo == "rocketmark/stagehand"
+
+
+# @spec CTRL-POLICY-002
+def test_unenrolled_repo_returns_none(tmp_path, monkeypatch):
+    policy_path = write_policy(tmp_path / "policy.toml", MINIMAL_POLICY)
+    monkeypatch.setattr("modok_controller.policy.POLICY_PATH", policy_path)
+
+    config = PolicyConfig.load()
+
+    assert config.project("someone-else/unrelated-repo") is None
+
+
+# @spec CTRL-POLICY-003
+def test_omitted_fields_apply_documented_defaults(tmp_path, monkeypatch):
+    policy_path = write_policy(tmp_path / "policy.toml", DEFAULTS_POLICY)
+    monkeypatch.setattr("modok_controller.policy.POLICY_PATH", policy_path)
+
+    config = PolicyConfig.load()
+    policy = config.project("rocketmark/stagehand")
+
+    assert policy is not None
+    assert policy.trigger_label == "modok:ready"
+    assert policy.allowed_branch == "main"
+    assert policy.cloud_permitted is False
+    assert policy.execution_budget_seconds is None
+
+
+# ---------------------------------------------------------------------------
+# Authorization predicate
+# ---------------------------------------------------------------------------
+
+
+def _policy(approved=("alice", "bob")):
+    from modok_controller.policy import ProjectPolicy
+
+    return ProjectPolicy(repo="rocketmark/stagehand", approved_operators=frozenset(approved))
+
+
+# @spec CTRL-POLICY-004
+def test_human_on_allowlist_is_authorized():
+    assert is_authorized_actor("alice", ActorType.HUMAN, _policy()) is True
+
+
+# @spec CTRL-POLICY-005
+def test_bot_on_allowlist_by_name_is_not_authorized():
+    """The adversarial case CTRL-PROP-005 names explicitly: an actor typed as a
+    bot/App that happens to be on the allowlist by name must still fail."""
+    assert is_authorized_actor("alice", ActorType.BOT, _policy(approved=("alice",))) is False
+
+
+# @spec CTRL-POLICY-005
+def test_app_on_allowlist_by_name_is_not_authorized():
+    assert is_authorized_actor("alice", ActorType.APP, _policy(approved=("alice",))) is False
+
+
+# @spec CTRL-POLICY-005
+def test_unknown_actor_type_is_never_authorized():
+    assert is_authorized_actor("alice", ActorType.UNKNOWN, _policy(approved=("alice",))) is False
+
+
+# @spec CTRL-POLICY-006
+def test_human_not_on_allowlist_is_not_authorized():
+    assert is_authorized_actor("eve", ActorType.HUMAN, _policy()) is False
+
+
+# @spec CTRL-POLICY-007
+@given(
+    actor_login=st.text(min_size=1, max_size=40),
+    actor_type=st.sampled_from([ActorType.BOT, ActorType.APP, ActorType.UNKNOWN]),
+    allowlist=st.sets(st.text(min_size=1, max_size=40), max_size=10),
+)
+def test_non_human_never_authorized_regardless_of_allowlist_contents(
+    actor_login, actor_type, allowlist
+):
+    from modok_controller.policy import ProjectPolicy
+
+    policy = ProjectPolicy(repo="x/y", approved_operators=frozenset(allowlist))
+    assert is_authorized_actor(actor_login, actor_type, policy) is False
