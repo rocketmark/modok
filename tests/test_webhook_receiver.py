@@ -75,6 +75,7 @@ def _make_issue_payload(
     state: str = "open",
     action: str = "opened",
     labels: list[str] | None = None,
+    login: str = "alice",
 ) -> dict:
     return {
         "action": action,
@@ -84,6 +85,7 @@ def _make_issue_payload(
             "body": body,
             "state": state,
             "labels": [{"name": name} for name in (labels or [])],
+            "user": {"login": login},
         },
     }
 
@@ -661,6 +663,16 @@ def test_gh_issue_webhook_passes_raw_labels_through():
     payload = _make_issue_payload(labels=["modok:ready", "bug"])
     event = adapter.normalize_event(payload, "issues")
     assert event.data.labels == ("modok:ready", "bug")
+
+
+# @spec GHING-ISSUE-005
+def test_gh_issue_webhook_passes_author_login_through():
+    from modok.webhook.adapters.github import GitHubAdapter
+
+    adapter = GitHubAdapter()
+    payload = _make_issue_payload(login="dave")
+    event = adapter.normalize_event(payload, "issues")
+    assert event.data.author_login == "dave"
 
 
 def test_gh_merged_pr_produces_fix():

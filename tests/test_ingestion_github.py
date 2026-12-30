@@ -343,6 +343,18 @@ async def test_ingest_issue_labels_empty_tuple_when_no_labels(ingester, mock_cli
     assert event.data.labels == ()
 
 
+# @spec GHING-ISSUE-005
+@pytest.mark.asyncio
+async def test_ingest_issue_passes_author_login_to_customer_issue_data(ingester, mock_client):
+    issue = make_issue(number=26, login="dave")
+
+    with patch("modok.ingestion.github.run_ingest_event") as mock_run:
+        await ingester.ingest_issue(issue)
+
+    event = mock_run.call_args[0][0]
+    assert event.data.author_login == "dave"
+
+
 # ---------------------------------------------------------------------------
 # GHING-ISSUE-003 — ticket_kind_from_labels pure function
 # ---------------------------------------------------------------------------

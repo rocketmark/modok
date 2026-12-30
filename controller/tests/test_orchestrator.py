@@ -1,0 +1,161 @@
+"""Tests for modok_controller.orchestrator -- the M1.4 deterministic no-op
+cycle, proven against synthetic fixture data. Written before implementation
+(Phase 5). Each test cites its EARS spec via @spec."""
+
+from __future__ import annotations
+
+import sqlite3
+
+from modok_controller.candidate_events import content_hash as compute_content_hash
+from modok_controller.policy import ActorType, ProjectPolicy
+from modok_controller.run_ledger import LiveIssueState, get_run
+from modok_controller.orchestrator import run_cycle
+
+_ENTRY_CONTENT_HASH = compute_content_hash(
+    {"summary": "s", "raw_text": "body", "labels": ["modok:ready"], "status": "open"}
+)
+
+
+def _policy(approved=("alice",)):
+    return ProjectPolicy(
+        project_slug="stagehand", repo="rocketmark/stagehand", approved_operators=frozenset(approved)
+    )
+
+
+def _entry(journal_seq, ticket_id="1", labels=("modok:ready",), author_login="carol"):
+    return {
+        "journal_seq": journal_seq,
+        "kind": "customer_issue",
+        "data": {
+            "ticket_id": ticket_id,
+            "summary": "s",
+            "raw_text": "body",
+            "status": "open",
+            "source_system": "github",
+            "ticket_kind": None,
+            "labels": list(labels),
+            "author_login": author_login,
+        },
+        "created_at": "2026-12-30T00:00:00Z",
+    }
+
+
+def _journal_payload(entries, next_cursor=None):
+    return {
+        "schema_version": 1,
+        "project": "stagehand",
+        "entries": entries,
+        "next_cursor": next_cursor if next_cursor is not None else (entries[-1]["journal_seq"] if entries else 0),
+        "gap_detected": False,
+        "invalid_cursor": False,
+        "earliest_available_cursor": None,
+    }
+
+
+def _clean_live(actor_login="alice", content_hash=_ENTRY_CONTENT_HASH):
+    return LiveIssueState(
+        actor_login=actor_login, actor_type=ActorType.HUMAN, content_hash=content_hash, label_present=True
+    )
+
+
+# @spec CTRL-ORCH-002, CTRL-ORCH-004
+def test_full_cycle_completes_a_clean_candidate(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1)])
+
+    result = run_cycle(
+        "stagehand",
+        _policy(),
+        path=path,
+        modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(),
+    )
+
+    assert len(result.completed) == 1
+    assert result.blocked == []
+    assert result.rejected == []
+
+
+# @spec CTRL-ORCH-007
+def test_unauthorized_actor_ends_up_rejected_not_completed(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1)])
+
+    result = run_cycle(
+        "stagehand",
+        _policy(approved=("someone-else",)),
+        path=path,
+        modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(actor_login="alice"),
+    )
+
+    assert result.completed == []
+    assert len(result.rejected) == 1
+
+
+# @spec CTRL-ORCH-003, CTRL-ORCH-005
+def test_second_cycle_does_not_change_or_duplicate_completed_runs(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1)])
+
+    run_cycle(
+        "stagehand", _policy(), path=path, modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(),
+    )
+    result2 = run_cycle(
+        "stagehand", _policy(), path=path, modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(),
+    )
+
+    assert result2.completed == []  # nothing new to complete -- already done
+    conn = sqlite3.connect(str(path))
+    transition_count = conn.execute(
+        "SELECT COUNT(*) FROM run_transitions WHERE to_state = 'COMPLETED'"
+    ).fetchone()[0]
+    conn.close()
+    assert transition_count == 1  # not duplicated
+
+
+# @spec CTRL-ORCH-006
+def test_crash_after_authorized_resumes_to_completed(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1)])
+
+    # First cycle, but simulate a crash right after AUTHORIZED by manually
+    # stopping the run there (standing in for "the process died before the
+    # next capability call").
+    from modok_controller.candidate_events import candidates_for_project
+    from modok_controller.run_ledger import authorize, create_run_from_candidate
+
+    # Prime the candidate row the same way consume_once would, without
+    # running the rest of the cycle.
+    from modok_controller.candidate_events import consume_once
+
+    consume_once("stagehand", _policy(), path=path, modok_call=lambda args: payload)
+    row = candidates_for_project("stagehand", path=path)[0]
+    run_id = create_run_from_candidate(
+        admission_key=row["admission_key"],
+        project_slug="stagehand",
+        repo="rocketmark/stagehand",
+        ticket_id=row["ticket_id"],
+        pinned_content_hash=row["content_hash"],
+        issue_author=row["author_login"],
+        path=path,
+    )
+    authorize(run_id, _policy(), _clean_live(content_hash=row["content_hash"]), path=path)
+    assert get_run(run_id, path=path)["state"] == "AUTHORIZED"
+
+    # Resume via a normal cycle -- must not re-authorize from RECEIVED,
+    # must reach COMPLETED.
+    result = run_cycle(
+        "stagehand", _policy(), path=path, modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(content_hash=run["pinned_content_hash"]),
+    )
+
+    assert run_id in result.completed
+    conn = sqlite3.connect(str(path))
+    reauthorized = conn.execute(
+        "SELECT COUNT(*) FROM run_transitions WHERE run_id = ? AND to_state = 'AUTHORIZED'", (run_id,)
+    ).fetchone()[0]
+    conn.close()
+    assert reauthorized == 1  # authorized exactly once, not re-run

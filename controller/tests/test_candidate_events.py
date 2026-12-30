@@ -9,6 +9,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from modok_controller.candidate_events import (
+    candidates_for_project,
     consume_once,
     content_hash,
     get_cursor,
@@ -23,7 +24,14 @@ def _policy(trigger_label="modok:ready"):
     )
 
 
-def _entry(journal_seq, ticket_id="1", labels=("modok:ready",), summary="s", status="open"):
+def _entry(
+    journal_seq,
+    ticket_id="1",
+    labels=("modok:ready",),
+    summary="s",
+    status="open",
+    author_login="carol",
+):
     return {
         "journal_seq": journal_seq,
         "kind": "customer_issue",
@@ -35,6 +43,7 @@ def _entry(journal_seq, ticket_id="1", labels=("modok:ready",), summary="s", sta
             "source_system": "github",
             "ticket_kind": None,
             "labels": list(labels),
+            "author_login": author_login,
         },
         "created_at": "2026-12-30T00:00:00Z",
     }
@@ -118,6 +127,30 @@ def test_distinct_revisions_produce_distinct_candidates(tmp_path):
     consume_once("stagehand", _policy(), path=path, modok_call=lambda args: payload2)
 
     assert len(_candidate_rows(path)) == 2
+
+
+# @spec CTRL-EVT-009
+def test_admitted_row_carries_author_login(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1, ticket_id="1", author_login="dave")])
+
+    consume_once("stagehand", _policy(), path=path, modok_call=lambda args: payload)
+
+    rows = candidates_for_project("stagehand", path=path)
+    assert rows[0]["author_login"] == "dave"
+
+
+# @spec CTRL-EVT-010
+def test_candidates_for_project_ordered_by_journal_seq(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload(
+        [_entry(1, ticket_id="1"), _entry(2, ticket_id="2"), _entry(3, ticket_id="3")]
+    )
+
+    consume_once("stagehand", _policy(), path=path, modok_call=lambda args: payload)
+
+    rows = candidates_for_project("stagehand", path=path)
+    assert [r["journal_seq"] for r in rows] == [1, 2, 3]
 
 
 # ---------------------------------------------------------------------------

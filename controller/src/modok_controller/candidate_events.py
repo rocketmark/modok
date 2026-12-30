@@ -44,6 +44,7 @@ def _connect(path: Path | None) -> sqlite3.Connection:
             ticket_id TEXT NOT NULL,
             content_hash TEXT NOT NULL,
             journal_seq INTEGER NOT NULL,
+            author_login TEXT,
             created_at TEXT NOT NULL
         )
         """
@@ -128,14 +129,15 @@ def consume_once(
             admission_key = f"{policy.repo}:{data['ticket_id']}:{hash_}"
             cur = conn.execute(
                 "INSERT OR IGNORE INTO candidate_events "
-                "(admission_key, project_slug, ticket_id, content_hash, journal_seq, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "(admission_key, project_slug, ticket_id, content_hash, journal_seq, author_login, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     admission_key,
                     project_slug,
                     data["ticket_id"],
                     hash_,
                     entry["journal_seq"],
+                    data.get("author_login"),
                     entry["created_at"],
                 ),
             )
@@ -151,3 +153,18 @@ def consume_once(
         set_cursor(project_slug, next_cursor, path=path)
 
     return ConsumeResult(admitted=admitted, needs_reconciliation=False, cursor_advanced_to=next_cursor)
+
+
+def candidates_for_project(project_slug: str, *, path: Path | None = None) -> list[dict]:
+    """All admitted candidate_events rows for a project -- the orchestrator's
+    (M1.4) input set for creating/advancing runs."""
+    conn = _connect(path)
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM candidate_events WHERE project_slug = ? ORDER BY journal_seq ASC",
+            (project_slug,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()

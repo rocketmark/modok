@@ -19,6 +19,8 @@ LLD: `docs/llds/ctrl-candidate-events.md`
 - [x] **CTRL-EVT-002** [U]: The admission key for an admitted entry shall be `f"{policy.repo}:{ticket_id}:{content_hash}"`, where `content_hash` is a deterministic SHA-256 of `(summary, raw_text, sorted(labels), status)`.
 - [x] **CTRL-EVT-003** [P]: Inserting the same admission key twice (e.g. processing overlapping or repeated journal ranges) shall never produce more than one `candidate_events` row for that key (`INSERT OR IGNORE` on a `PRIMARY KEY`/`UNIQUE` column) — property-tested across arbitrary repeated/overlapping entry sequences (CTRL-PROP-002).
 - [x] **CTRL-EVT-004** [U]: Two distinct revisions of the same issue (same `ticket_id`, different `summary`/`raw_text`/`labels`/`status`) shall produce two distinct admission keys and therefore two distinct `candidate_events` rows.
+- [x] **CTRL-EVT-009** [U]: An admitted `candidate_events` row shall carry the journal entry's `author_login` (may be `None`), for M1.3/M1.4's run creation (`issue_author`).
+- [x] **CTRL-EVT-010** [U]: `candidates_for_project(project_slug)` shall return every `candidate_events` row for that project, ordered by `journal_seq` ascending.
 
 ---
 
