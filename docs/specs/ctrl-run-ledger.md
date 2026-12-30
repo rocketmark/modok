@@ -1,0 +1,61 @@
+# Controller: Run Ledger & Authorization Gate Specs
+
+Specs for `modok_controller.run_ledger`.
+
+LLD: `docs/llds/ctrl-run-ledger.md`
+
+---
+
+## Test Level Convention
+
+- **[U]** — Unit test with mocked dependencies.
+- **[P]** — Property test (`hypothesis`). Implies [U].
+
+---
+
+## Run Creation
+
+- [x] **CTRL-RUN-001** [U]: `create_run_from_candidate` shall create exactly one `runs` row per distinct `admission_key`, in state `RECEIVED`.
+- [x] **CTRL-RUN-002** [P]: Calling `create_run_from_candidate` more than once for the same `admission_key` shall never create a second row — property-tested across arbitrary repeat counts (CTRL-PROP-003).
+
+---
+
+## State Transitions
+
+- [x] **CTRL-RUN-003** [U]: `transition(run_id, to_state)` shall apply the transition only if an edge from the run's current state to `to_state` exists in the declared transition table; otherwise it shall raise `InvalidTransitionError` and leave the run's state unchanged.
+- [x] **CTRL-RUN-004** [U]: Every successful `transition` call shall append one row to `run_transitions` recording `from_state`, `to_state`, `reason`, and a timestamp — never overwriting prior rows.
+- [x] **CTRL-RUN-005** [P]: No sequence of valid transitions shall ever move a run out of a terminal state (`COMPLETED`, `REJECTED`, `FAILED`, `CANCELLED`) — property-tested via random walks over the transition table (CTRL-PROP-004).
+
+---
+
+## Authorization Gate — first check (`RECEIVED → AUTHORIZED`)
+
+- [x] **CTRL-RUN-006** [U]: When `live.label_present` is `False`, `authorize` shall transition the run to `REJECTED` with reason `"label not present"` and shall not record `authorizing_actor`.
+- [x] **CTRL-RUN-007** [U]: When `live.content_hash` does not equal the run's `pinned_content_hash`, `authorize` shall transition the run to `REJECTED` with reason `"stale: content changed since detection"`.
+- [x] **CTRL-RUN-008** [U]: When `is_authorized_actor` returns `False` for `(live.actor_login, live.actor_type, policy)`, `authorize` shall transition the run to `REJECTED` with reason `"actor not authorized"`.
+- [x] **CTRL-RUN-009** [U]: When all three checks pass, `authorize` shall transition the run to `AUTHORIZED` and record `issue_author`, `authorizing_actor = live.actor_login`, and `authorization_evidence` containing at least `actor`, `checked_at`, and `content_hash` — `issue_author` and `authorizing_actor` shall be stored as distinct fields even when equal in value (CTRL-PROP-005).
+- [x] **CTRL-RUN-010** [P]: For any `live.actor_type` other than `ActorType.HUMAN`, `authorize` shall reject regardless of `live.actor_login` or `policy.approved_operators` contents — property-tested (CTRL-PROP-005, same adversarial shape as CTRL-POLICY-007).
+
+---
+
+## Authorization Gate — second check (`AUTHORIZED → EXECUTING` and every subsequent call boundary)
+
+- [x] **CTRL-RUN-011** [U]: When `live.label_present` is `False` and the run is still at `AUTHORIZED` (nothing executed yet), `check_before_execution` shall transition the run to `CANCELLED`.
+- [x] **CTRL-RUN-012** [U]: When `live.label_present` is `False` and the run is at `EXECUTING` or `VERIFYING`, `check_before_execution` shall transition the run to `BLOCKED` with reason `"revoked"`, and shall not alter any other run field (CTRL-PROP-006).
+- [x] **CTRL-RUN-013** [U]: When `live.content_hash` does not equal the run's `pinned_content_hash`, `check_before_execution` shall transition the run to `BLOCKED` with reason `"stale: content changed after authorization"`, regardless of whether the run is at `AUTHORIZED`, `EXECUTING`, or `VERIFYING` (CTRL-PROP-010).
+- [x] **CTRL-RUN-014** [U]: When neither condition holds, `check_before_execution` shall return a non-blocking outcome and shall not transition the run's state.
+- [D] **CTRL-RUN-015**: Resuming a `BLOCKED`/`REJECTED`/`CANCELLED` run via a fresh authorizing event. Deferred — resuming in this architecture is a new run via a new `candidate_events` row, not a mutation of the old one; no resume function is built or needed in M1.
+
+---
+
+## Leases
+
+- [x] **CTRL-RUN-016** [U]: `acquire_lease(run_id, owner, ttl_seconds)` shall fail (return `False`, not raise) when an unexpired lease held by a different owner already exists for that run.
+- [x] **CTRL-RUN-017** [U]: `acquire_lease` shall succeed when no lease exists, the existing lease has expired, or the existing lease is already held by the same owner.
+- [x] **CTRL-RUN-018** [U]: `release_lease(run_id)` shall clear `lease_owner`/`lease_expires_at` unconditionally.
+
+---
+
+## Live-state fetch (deferred scope)
+
+- [D] **CTRL-RUN-019**: A real GitHub API implementation of `LiveIssueState` fetching. Deferred — blocked on provisioning the controller's own GitHub bot identity/token (M0 review open item), not a design gap in this LLD. `authorize`/`check_before_execution` take `LiveIssueState` as an injected value and are fully specified and tested independent of how it is obtained.
