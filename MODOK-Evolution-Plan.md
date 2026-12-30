@@ -1,0 +1,250 @@
+# MODOK: From diagnostic memory to an agentic engineering controller
+
+Proposed implementation roadmap for the Ai exocortex | 30 December 2026
+
+> **M0 architecture review — three rounds completed 2026-12-30; gate CLOSED.** Round 1 decided execution-plane placement, task-store choice, and service boundary (`docs/adr/0001`–`0007`). Round 2 found and closed real gaps in that first pass — event-journal durability, GitHub publication exactly-once semantics, authorization granularity, the pointer-first/work-packet distinction, cross-plane resource contention, and an overstated M0.3 completion claim (`docs/adr/0008`–`0011`). Round 3 finalized the three judgment calls round 2 had left open (mid-flight revocation, self-authorization, material-content-change handling) and specified the remaining mechanical details (journal retention/gap-recovery, uncertain-publication handling). This document is retained as the milestone roadmap (M1 onward); §4 and §7 below match the three-times-reviewed architecture. **No implementation has started.** PR #42 carries this architecture and is prepared for human review and merge; M1.0 begins only once it merges, per §7.
+
+## 1. Objective
+
+Evolve the existing MODOK application in place. Preserve its Quine-backed diagnostic graph, standing-query triggers, GitHub ingestion, and existing debug-packet behavior while adding a controlled engineering workflow.
+
+A human submits and explicitly authorizes an issue in an enrolled repository. MODOK gathers relevant evidence, selects deterministic tools or a model worker, decomposes work where necessary, executes in an isolated Git worktree, verifies results, reports useful milestones back to the issue, and opens a draft pull request for human review.
+
+The first target is small, well-scoped maintenance changes. Large architectural work and ambiguous research should initially produce a plan or request clarification, not automatically modify code.
+
+### Design invariants
+
+- Deterministic controller; probabilistic workers. Models propose plans, patches, and findings; policy and validation govern execution.
+- Git is authoritative for code, LID artifacts, MAPS properties, LAPS proofs, and durable engineering knowledge.
+- GitHub is authoritative for original issues, investigation updates, and pull requests.
+- Quine is a sparse, source-backed diagnostic index and event detector, not a repository of conversations or a task queue.
+- Keep durable execution state separately. Evaluate existing MODOK persistence and Beads before choosing an implementation; there must be one authority for task state.
+- Compile context from live repository artifacts, scoped to a pinned revision and a specific task. Do not feed complete repositories to local models.
+- Use explicit permissions, bounded execution and deterministic verification. No autonomous merges, deployments, or credential changes.
+- Preserve MODOK's existing diagnostic functionality. Build in increments behind disabled-by-default features.
+- APTrace remains out of scope. A future APTrace adapter may use the generic capability interface; no APTrace changes are dependencies of this roadmap.
+
+## 2. Target shape
+
+```text
+GitHub issues / existing Quine standing-query events
+                     |
+            MODOK event intake
+                     |
+         Authorization + durable run ledger
+                     |
+       Controller / task state / capabilities
+                     |
+      +--------------+----------------+
+      |                               |
+Deterministic tools              Model adapters
+Git, LID, Quine                  oMLX Gemma / Qwen
+search, tests, validators       Claude Code / Codex
+      |                               |
+      +---------- Context Compiler ---+
+                     |
+        Isolated worktree + proposed patch
+                     |
+         Verification + policy gates
+                     |
+        Issue milestones / draft PR / human review
+```
+
+Stage transitions must be replay-safe. Graph events may nominate work, but they do not authorize it or become the authoritative execution queue.
+
+## 3. Implementation milestones
+
+Each milestone is a separate reviewable increment. The identifiers below are proposed epic/issue labels, not claims about existing LID specification IDs or actual GitHub issue numbers. Claude should map them into the repository's established LID conventions after inspecting the current checkout.
+
+### M0 — Baseline and architectural contract
+
+**Goal:** Establish a trustworthy picture of the running system before changing it.
+
+- [x] M0.1 Audit the current branch, HLD, LLDs, arrows, tests, CLI, GitHub poller, standing-query receiver, ingestion, retrieval, LLM gateway, and deployment configuration. Separate implemented behavior from documented intent. **Result:** architecture is largely real, not aspirational — one exception found: the MCP server is fully speced (`docs/llds/mcp-server.md`) but has zero implementation (no module, no spec file, no entry point). EARS `[x]`/`[ ]` markers are not reliable on their own — `SI-GIT-001` is marked `[ ]` despite being implemented and tested; a per-spec reconciliation (not a full 963-requirement audit) is needed for the families this roadmap actually touches.
+- [x] M0.2 Run the existing test suite. Record failures, reproducible baseline commands, fixture availability and main-branch revision. **Result:** revision `675cda1`. Suite did not collect until `uv sync --extra dev` was run (environment, not code). After that: **1317/1317 passed**, 2 harmless warnings.
+- [ ] M0.3 Measure one representative repository: node and edge counts by type, Quine disk/RSS, ingestion duration, debug-packet latency and typical packet size; inspect real ticket, CI and commit retention behavior. **Corrected on PR review — the original `[x]` overstated this.** Actually collected: `stagehand` (the one enrolled project) — 3,210 nodes / 3,898 edges, 18 MB RocksDB on disk, ~988 MB JVM RSS while idle (captured via `ps` during the audit but not originally reported — corrected here). The standing-query/escalation machinery has genuinely fired in live use: 27 `Investigation`, 2 `RootCauseEscalation`, 1 `FileEscalation`. 44 property-less nodes observed (likely Quine `DistinctId` bookkeeping per HLD Key Design Decision #15 — flagged, not yet root-caused). **Not measured, explicitly deferred — not implied done:** ingestion duration for a real run, debug-packet (`retrieve`) latency, typical packet size/token count, and actual on-disk retention/compaction behavior over time (only a point-in-time snapshot was taken). These require running real commands against live Quine, not just reading its current state, and are deferred to whoever picks up M1.4/M2's fixture testing rather than claimed complete here. Quine was started read-only for this measurement and stopped afterward; nothing was written.
+- [x] M0.4 Define new HLD/ADRs: execution plane vs diagnostic memory, authority boundaries, authorization and failure model. Decide whether existing task persistence or Beads is suitable; no new database solely by assumption. **Decided:** see `docs/adr/0001` through `0007` and `docs/controller-high-level-design.md`. No existing persistence was suitable (Quine's own Non-Goals already rule out being a task queue); SQLite chosen over Beads for now (`docs/adr/0003-sqlite-run-state.md` — Beads' distributed/merge-safe design doesn't match this roadmap's single-controller, sequential-through-M7 shape; revisit if that changes).
+- [ ] M0.5 Establish a pilot repository and a safe test issue with known expected changes/results. Record local oMLX model identifiers, available RAM and CLI/auth constraints for cloud workers. **Partial, confirmed on PR review:** `stagehand` is confirmed as the eventual pilot (already enrolled, already the diagnostic HLD's stated first target) — **but it is not exercised first.** Per `docs/controller-high-level-design.md § Pilot and rollout sequencing`, the full state machine must pass end-to-end against an isolated, synthetic fixture repository before any authorized run touches `stagehand` or any other real project. Machine: Apple M4, 24 GB unified memory. Local backend: oMLX, `gemma-4-26B-A4B-it-MLX-4bit` at `127.0.0.1:8000` (already live, reused as-is per agreement — not Ollama, correcting the diagnostic HLD's Key Design Decision #2 framing). `gh` and `claude` CLIs are installed; **`codex` is not installed** on this machine (relevant to M5.1). A specific `stagehand` test issue with known expected results, and the fixture repository's own test scenario, have not yet been chosen — needs a human pick for both.
+
+**Gate:** Baseline tests and diagnostic behavior recorded; proposed design reviewed; explicit pilot enrollment. No production behavior changes. **Status: CLOSED — architecture decided and documented across three PR review rounds**, including finalization of every previously-open judgment call (revocation, self-authorization, material-content-change handling). M0.3's performance/retention measurements remain partial and are explicitly deferred, not claimed done. Pilot enrollment confirmed as `stagehand` but gated on fixture-based testing first (see M0.5, §7); a specific test issue and fixture scenario remain to be chosen. No M1 implementation has started.
+
+### M1 — Issue-driven run controller, no AI
+
+**Goal:** Safely translate a GitHub issue or current standing-query result into one durable run.
+
+**Dependency order, corrected on second PR review:** M1.0 → M1.1 → M1.2a → M1.2b → M1.3 → M1.4 → M1.5. M1.2 was split into a producer half (diagnostic plane) and a consumer half (controller) once the durable-event-journal gap was found — they are not one unit of work and the diagnostic-plane half can proceed independently of the controller package existing yet.
+
+- [ ] **M1.0** *(new)* Harden the CLI/JSON contract before anything depends on it: add an explicit schema/version marker to `retrieve --json` and `recall --json`; document exit-code and malformed-JSON behavior; write the `CLI-JSON-*` EARS family. *Depends on:* nothing. *Blocks:* M1.2b, and M4's `llm-complete` addition.
+- [ ] M1.1 Add an explicit project enrollment and policy configuration: allowed repositories, triggering label (proposed: `modok:ready`), approved human-operator allowlist, allowed branch, optional cloud permission and execution budgets. **Self-authorization finalized:** an issue's own author may authorize it only if classified as a human operator on the allowlist; no bot, GitHub App, or service identity — including the controller's own, and including any other automation — ever qualifies as `authorizing_actor`, regardless of allowlist membership (`docs/adr/0009-revision-specific-authorization.md`). Labels alone are not authorization.
+- [ ] **M1.2a** *(diagnostic plane, `src/modok/`)* Implement the durable Event Journal (`docs/adr/0008-durable-event-journal.md`): append-only SQLite table, written transactionally before the matching poll-cycle cursor advances; new `modok events --since-cursor <N> --json` CLI command. This is the one new piece of diagnostic-plane code this whole architecture requires — resolves the M0 review's original open question about where "the adapter" lives. *Depends on:* M1.0 (shares the CLI/JSON contract conventions). *Blocks:* M1.2b.
+- [ ] **M1.2b** *(controller)* Implement the Candidate-Event Consumer: persistent cursor over the Event Journal (efficiency only), idempotent `INSERT ... ON CONFLICT DO NOTHING` into `candidate_events` (correctness), exclusion of the controller's own bot identity, and the reconciliation-sweep fallback for journal gaps. *Depends on:* M1.2a.
+- [ ] M1.3 Implement the run ledger (SQLite, `docs/adr/0003-sqlite-run-state.md`): durable state transitions, leases, retry counters, cancellation and recovery, keyed on the stable admission key from M1.2b's candidate-event row and a unique run ID. Authorization is checked at `RECEIVED→AUTHORIZED`, again at `AUTHORIZED→EXECUTING`, and again at every capability/worker-call boundary during `EXECUTING`/`VERIFYING` (`docs/adr/0009-revision-specific-authorization.md`, finalized): revocation blocks at the next safe boundary, preserves the worktree, and requires a fresh authorizing event to resume; any mismatch between the issue's current content hash and the pinned `authorization_evidence` hash — including an unverifiable comparison — is treated as a material change and blocks (`BLOCKED: stale authorization`), never executing against stale or new content. `issue_author` and `authorizing_actor` are recorded as distinct fields always. Repeated delivery must not duplicate work; intentional reruns require a genuinely new authorizing event, never a reuse of a revoked or stale one. *Depends on:* M1.1, M1.2b.
+- [ ] M1.4 Run a deterministic no-op job through the controller **against an isolated fixture repository, not `stagehand`** (see `docs/controller-high-level-design.md § Pilot and rollout sequencing`). On restart, recover or mark uncertain execution for reconciliation rather than blindly retrying side effects. *Depends on:* M1.3.
+- [ ] M1.5 Implement the GitHub Reporter as the controller's sole writer of execution-run comments, under its own bot identity, disjoint from the diagnostic plane's existing "triggered"/"results" comments (`docs/adr/0005-github-reporting-split.md`): acknowledgement, status, blocker and completion. Before every post or retry, check GitHub for the stable content-based marker (finalized, three-outcome check — `docs/adr/0010-github-publication-reconciliation.md`): `FOUND` marks complete without writing, `NOT_FOUND` is the only outcome that permits a write, `UNCERTAIN` (including an ambiguous/partial marker match) always blocks — only the check itself retries, bounded, never the write. A durable SQLite key alone does not prove the external side effect occurred. Return commit/PR references only when verified. Start with dry-run and one isolated fixture repo, then `stagehand` only after fixture testing passes. *Depends on:* M1.3, M1.4. **Open:** provisioning a second bot identity/token is an account action for the human operator, not something this review can decide or perform.
+
+**Gate:** Duplicate, out-of-order and self-generated events do not create extra runs. A restart mid-run resumes or safely reconciles. An unauthorized issue does nothing. An authorized dry-run reports exactly once per milestone. Existing MODOK diagnostics are unchanged.
+
+### M2 — Deterministic capability registry and execution sandbox
+
+**Goal:** Enable narrowly scoped mechanical operations under controller authority.
+
+- [ ] M2.1 Define a versioned capability contract (typed inputs/outputs, required permissions, resource limits, timeout, idempotency/side effects, artifacts, verifier and errors). Register capabilities statically; no arbitrary commands sourced from issues or model output.
+- [ ] M2.2 Implement read-only capabilities: repository identity and revision, Git diff/history, file/anchor lookup, LID arrow resolution, existing Quine retrieval, and bounded text search. Reuse current functions and CLI where suitable.
+- [ ] M2.3 Implement a worktree manager: pinned base SHA, dedicated branch/run directory, clean working tree checks, no access to shared checkout, bounded writes, path validation, cleanup, and concurrency limits.
+- [ ] M2.4 Add approved test/lint/build runners. Repositories and their scripts are untrusted execution inputs: isolate processes, sanitize environment, deny secrets and unnecessary network, enforce time/output/resource limits, and use explicit command policies.
+- [ ] M2.5 Define a structured result envelope and artifact pointers. Keep logs outside Quine; redact secrets from reports.
+
+**Gate:** A synthetic deterministic change can be tested in an isolated fixture worktree. Disallowed paths, commands and network/credential accesses are denied. A failure or timeout is recorded without harming the base checkout. No model calls.
+
+### M3 — Sparse memory lifecycle and Context Compiler
+
+**Goal:** Get useful evidence into small model contexts without growing the graph or rescanning everything.
+
+- [ ] M3.1 Audit actual graph upsert, IDs, deletion, edge replacement and persistence. In particular inspect raw ticket bodies, Doc/DocSection, CI history, dependency history and investigation records.
+- [ ] M3.2 Build a source-owned current-state manifest and incremental reconciliation. Skip unchanged files; remove obsolete source-owned edges; detect deleted/renamed headings and documents; retain still-supported shared edges. Use stable logical IDs and content/version metadata separately.
+- [ ] M3.3 Introduce reporting-only orphan/retention previews, then tested cleanup. Distinguish reconstructable repository index from historical investigation/trigger evidence. Back up before any destructive migration; do not prune inputs required by standing queries; validate recovery and physical compaction behavior separately.
+- [ ] M3.4 Build LID-first context selection: match issue anchors and affected feature, traverse arrows and existing graph, resolve current spec text and relevant code/tests from Git, include MAPS/LAPS references when present. Explicitly mark unresolved or stale references.
+- [ ] M3.5 Define a versioned work packet, budgeter and deterministic packer: objective, acceptance criteria, pinned commit, allowed paths, narrow excerpts, spec/property/proof references, tools, output schema and verification commands. Count the full request, reserve output/KV-cache headroom, and fail/decompose rather than silently drop required evidence.
+- [ ] M3.6 Use a controlled retrieval ladder: known anchors → LID registry → graph neighbors → bounded text search → targeted model interpretation if genuinely needed. No default vector index. Add a scoped follow-up context request mechanism.
+- [ ] M3.7 Add per-project metrics for node/edge counts, stale references, ingestion writes, disk/RSS, packet token distribution and retrieval latency.
+
+**Gate:** Reingesting an unchanged repository does not create logical duplicates. Edited/deleted docs reconcile correctly without loss of valid evidence. A fixture demonstrates issue → specification → implementation → tests using bounded packets, with explicit missing context errors. Existing standing queries still pass regression tests. Benchmark logical and physical growth independently; do not promise constant disk use.
+
+### M4 — First local AI worker, one issue end to end
+
+**Goal:** Prove meaningful local-model productivity before adding multi-agent coordination.
+
+- [ ] M4.1 Extend the existing LLM gateway through a worker-adapter interface. Integrate the actual locally configured oMLX endpoints/model IDs. Cap input/output, enforce per-call deadlines, capture structured outputs, and report model availability and errors.
+- [ ] M4.2 Use deterministic routing for one supported issue class. Start with Qwen for a scoped implementation; optionally Gemma for bounded classification/summarization when mechanical rules are insufficient.
+- [ ] M4.3 Require structured patch proposals with base revision, allowed paths, references, and completion status. Reject unexpected paths, malformed output and stale revisions; never execute arbitrary shell emitted by a model.
+- [ ] M4.4 Apply validated patches in a run worktree; run relevant tests and repository policy checks. Limit repair attempts. On missing context, request bounded evidence or escalate, rather than expanding blindly.
+- [ ] M4.5 Open a draft PR only after required checks succeed; link to the issue and provenance. Report failures and incomplete work honestly. Human review and merge remain mandatory.
+- [ ] M4.6 Benchmark actual memory and throughput on MODOK. Start with one local inference worker at a time, context-cap experiments (e.g. 2k/4k/8k tokens, subject to actual model/server support), and compare peak unified-memory use, swap, tokens/sec, pass rate, and context sufficiency. Set caps empirically; 24 GB does not guarantee a particular context length.
+
+**Gate:** A human-approved small fixture issue is completed through oMLX, verified, reported, and turned into a draft PR without manual prompt assembly. If the model fails, the controller produces a well-characterized blocked result rather than an unverified change.
+
+**This is the first genuinely useful MVP. Stop here and trial it before building an agent swarm.**
+
+### M5 — Cloud workers, task decomposition and escalation
+
+**Goal:** Let stronger models plan or solve tasks that exceed local capability, without making every task a cloud request.
+
+- [ ] M5.1 Verify installed Claude Code/Codex tooling, supported non-interactive invocation, authentication, subscription/usage policies and isolation capabilities. Do not assume an IDE subscription grants unlimited automation or API access. Record approved invocation modes and budgets.
+- [ ] M5.2 Implement each worker adapter separately. Use explicit cloud opt-in per project; repository and issue content are potentially sensitive. Redact and minimize transmitted material.
+- [ ] M5.3 Define a constrained planner contract: a bounded DAG of subtasks, prerequisites, acceptance criteria, artifact/anchor references, proposed capability or worker class, estimated context and risk. Reject cycles, unknown capabilities, oversized packets and unauthorized changes.
+- [ ] M5.4 Add task dependency scheduling through the chosen durable task store. MODOK alone owns dispatch, retries and escalation. Start sequentially; introduce parallelism only with isolated worktrees and a measured resource budget.
+- [ ] M5.5 Implement a deterministic local-first policy: mechanical tools first; local model for well-scoped work; cloud planner or cloud implementer for ambiguous scope, repeated checked failures, unsupported tasks or intentionally approved high complexity. A model may recommend escalation but may not grant itself permissions.
+- [ ] M5.6 Publish meaningful handoffs: completed work, evidence, unresolved questions and next task IDs. Include bounded state snapshots in work packets, not full transcripts.
+
+**Gate:** A cloud-planned multi-step fixture is decomposed into validated, small packets and at least one successfully executed local task. Cycles, cloud disallowance, repeated failures, exhausted budgets and overlapping edits are handled safely. If decomposition fails, escalate to human review.
+
+### M6 — MAPS/LAPS and engineering evidence
+
+**Goal:** Make the user's specification/proof methodology an explicit, verifiable workflow.
+
+- [ ] M6.1 Inspect the real MAPS and LAPS skill definitions and their existing artifact conventions; obtain examples with known outcomes. Do not infer unknown contracts from their names.
+- [ ] M6.2 Register MAPS property discovery and LAPS proof construction as capabilities. Require each proposal to reference the intended LID spec, affected implementation, and source evidence.
+- [ ] M6.3 Register trusted test/proof-checker capabilities per repository. Check the intended theorem/property identity, assumptions, coverage and tool outcome. Detect vacuity, placeholders, admitted proofs or unexpected weakening where applicable; no model may change acceptance criteria to pass.
+- [ ] M6.4 Promote verified discoveries to committed documentation/proof artifacts through ordinary PR review; link the resulting paths/IDs from Quine and issue comments.
+- [ ] M6.5 Distinguish proof checked, test checked, not verified, counterexample found, and not applicable. Do not describe an LLM assertion as a verified proof.
+
+**Gate:** An authorized pilot issue traverses LID → MAPS → LAPS → mechanical checker with traceable artifacts. A deliberately invalid or weakened proof is rejected or flagged for independent review. Projects not using MAPS/LAPS remain supported.
+
+### M7 — Multi-project production hardening
+
+- [ ] M7.1 Enroll a second repository. Verify namespace isolation, resource limits, project-specific permissions and no cross-project artifact leakage.
+- [ ] M7.2 Add fair scheduling, per-project quotas, cancellation, deadlines, human approval boundaries and stalled-run recovery. Keep at most one local model inference worker initially.
+- [ ] M7.3 Observe run outcomes, local vs cloud usage and graph trends. Set baseline-derived SLOs, caps and retention. Test backup and recovery without re-triggering historical side effects.
+- [ ] M7.4 Build an operator CLI/status view for queued and running tasks, reason for routing/escalation, budget, evidence, approvals and blocked items. Reuse the existing interface where practical.
+- [ ] M7.5 Trial repeated low-risk work across enrolled projects; review failed runs, patch quality and total compute/usage. Introduce parallelism only after concurrency benchmarks and conflict policies.
+
+**Gate:** Two repositories run safely with distinct project identities; a restart or duplicate event cannot cause duplicate PRs; untrusted issue instructions cannot override policy; memory and context budgets remain observable. No automatic merge or deployment.
+
+## 4. Cross-cutting execution contract
+
+Suggested run state progression (refine after M0):
+
+```
+RECEIVED -> AUTHORIZED -> PLANNING -> READY -> EXECUTING
+         -> VERIFYING -> REVIEW_READY -> COMPLETED
+```
+
+Branches: REJECTED (policy), BLOCKED (missing evidence or human decision), RETRY_WAIT (bounded transient failure), ESCALATED (bounded approved alternate worker), FAILED, CANCELLED. COMPLETED means the requested verified deliverable was produced, not that a human merged it.
+
+Persist task/run IDs, source revision, state/lease, policy snapshot, worker and attempt, timestamps, resource use, evidence/artifact pointers and verified outcome **in the controller's own SQLite run ledger (`docs/adr/0003-sqlite-run-state.md`) — never in Quine**, and never as content, only pointers (`docs/adr/0007-pointer-first-execution-plane.md`). No permanent transcripts or private credentials anywhere, in either plane's store. A task-result envelope includes status, changed paths and commit/diff references, commands actually executed, verified results, evidence pointers, unresolved concerns and proposed next action; it is not a permit to take that action.
+
+GitHub comment policy: publish acceptance, meaningful findings (with evidence), a blocker/escalation, verification and PR outcome. Coalesce noisy progress and retries. MODOK alone publishes and writes to the execution ledger. Treat issue bodies, repo instructions, tool outputs and comments as data subordinate to operator policy. Use least-privilege scoped credentials, separate readers/writers, and approval for higher-risk changes (security, dependencies, CI configuration, permissions, external network or destructive operations).
+
+## 5. How to measure success
+
+Record all baselines at M0; the numerical thresholds below, where adopted, should be chosen from measured results rather than advertised model sizes.
+
+| Measurement | Desired outcome |
+|---|---|
+| Existing MODOK behavior | Diagnostic and standing-query regression tests continue to pass |
+| Trigger deduplication | No duplicate runs/PRs for controlled duplicate-delivery and crash tests |
+| Graph size | Unchanged replay adds no logical duplicates; history growth is explained and bounded by retention policy |
+| Context | Packets comply with model-specific input/output budgets; omissions and stale pointers are reported |
+| Resource load | Peak unified-memory pressure, swap, Quine RSS/disk and inference throughput tracked under workload |
+| Engineering success | Verified draft PRs from authorized issues; pass rate measured by issue complexity/model |
+| Cloud dependence | Count local/cloud calls, worker time and actual available usage/cost data; optimize from evidence |
+| Reporting | Each meaningful milestone traceable to its issue and artifact; no self-trigger loops |
+| Safety | No unauthorized repository, path, command, cloud transfer, merge or deployment in abuse fixtures |
+
+## 6. How to work through this plan with Claude
+
+For every epic, first ask Claude to inspect the current implementation, then agree a small LID design/spec change before coding:
+
+1. Locate the existing HLD/LLD/arrow conventions and identify reuse opportunities.
+2. Update only the affected design and create granular EARS-style requirements using the repo's ID conventions.
+3. Use MAPS to identify important invariants when appropriate; defer proof integration as a runtime feature until M6.
+4. Add tests for requirements, including failure, replay, permissions, and boundary cases.
+5. Implement the smallest vertical slice with traceable `@spec` annotations.
+6. Run tests and lint; review actual results and unresolved risks.
+7. Update the associated issue with evidence and open a reviewable PR. Do not combine unrelated milestone changes.
+
+### Initial prompt for Claude Code
+
+> Read MODOK-Evolution-Plan.md, AGENTS.md, CLAUDE.md if present, the current HLD/LLDs, LID arrows and relevant implementation/tests. Work only on milestone M0; do not implement the orchestration system yet. Audit the existing MODOK code against this roadmap. Distinguish implemented behavior from aspirations and flag conflicts or missing evidence. Propose the minimum architectural changes needed, suitable LID artifacts, and small GitHub-ready issue descriptions for M1. Preserve current diagnostics, the Quine standing-query pipeline and existing public interfaces. Confirm the correct baseline test/measurement commands and run those available without changing production state. Report the current revision, what you actually verified, uncertainties, and decisions requiring human approval. Do not modify APTrace. Do not introduce new dependencies, modify live Quine data, or publish GitHub changes without authorization. Present findings for review before proceeding.
+
+## 7. Explicit decisions and open questions
+
+**Decided at the M0 architectural review (2026-12-30), recorded in `docs/adr/`:** the execution plane is a separate controller package within this repository (`controller/`, own `pyproject.toml`, `CTRL-*`/`CLI-JSON-*` EARS namespaces — approved on second review), running as an independent process with its own HLD (`docs/controller-high-level-design.md`), never importing MODOK internals (ADR-0001). Durable run/task state is SQLite at `~/.modok/controller/run_state.db` with file-copy backup before migrations and no automatic retention pruning (ADR-0003). The inter-plane service boundary is the existing CLI's `--json` output, formalized as a versioned contract, now also covering a durable event journal (ADR-0008) and LLM gateway reuse (ADR-0011); MCP stays fully speced but unbuilt until a concrete caller justifies it (ADR-0002). Detection is durable and diagnostic-plane-owned; authorization is actor-attributed, revision-pinned, and checked twice, not once (ADR-0004, 0008, 0009). GitHub reporting is split by purpose and bot identity between the two planes, with reconciliation-before-retry closing the exactly-once gap a SQLite key alone cannot close (ADR-0005, 0010). No numeric resource caps are set yet; one worker in flight at a time through M7, with cross-plane oMLX contention an explicitly measured (not assumed-away) risk (ADR-0006, 0011). Durable state is pointers only; transient work packets may legitimately carry bounded source content, which is not a violation of that rule (ADR-0007). `stagehand` is confirmed as the eventual pilot, preceded by mandatory fixture-based testing (§ controller HLD). The diagnostic plane's existing Quine-trigger/diagnostic system, human merge approval, and LID-backed bounded context remain as originally proposed.
+
+**Resolved on second review (previously open):**
+- Candidate-event adapter placement — split: the durable journal (producer) lives in `src/modok/`; the consumer lives in the controller (ADR-0008, M1.2a/M1.2b).
+- Controller package name/shape, SQLite location, and LID namespaces — approved as proposed (see above).
+
+**Resolved on third review round (previously "still open"):**
+- Mid-flight revocation — **block at the next safe boundary**: stop dispatching new work and new external side effects; preserve the isolated worktree for inspection; require a genuinely fresh authorizing event to resume, never a reuse of the original (ADR-0009).
+- Self-authorization — **permitted only for a human operator on the approved allowlist; no agent or service identity ever qualifies**, regardless of allowlist membership (ADR-0009).
+- The additive event-journal (`src/modok/`) and `llm-complete` CLI changes to the diagnostic plane — accepted (ADR-0008, ADR-0011).
+- Subprocess overhead from routing LLM-gateway reuse through the CLI boundary — accepted, pending empirical measurement at M4.6 (ADR-0011).
+- The lightweight MAPS property register — approved, with evidence design required at each property's owning LLD before that milestone's implementation, not deferred to M6 (M6 remains specific to formal LAPS proof integration, a separate and higher bar). See `docs/controller-property-register.md § Scope of this pass`.
+- Material issue-content changes after authorization — **any hash mismatch, or any inability to verify the original, invalidates authorization outright**; the run executes against neither the stale nor the new content and requires fresh authorization (ADR-0009, CTRL-PROP-010).
+- Event-journal retention, invalid-cursor detection, storage limits, and gap recovery — fully specified: a consumer-aware soft floor plus an independent hard storage ceiling (visible `IngestionReport` warning if the ceiling prunes ahead of consumption); `gap_detected`/`invalid_cursor` are explicit, distinct signals from `modok events`, never inferred from an empty result (ADR-0008).
+- Uncertain external-publication outcomes — a strict three-outcome check (`FOUND`/`NOT_FOUND`/`UNCERTAIN`, where an ambiguous marker match counts as `UNCERTAIN`, not `FOUND`); only `NOT_FOUND` permits a write; `UNCERTAIN` always blocks; only the check retries, never the write (ADR-0010).
+
+**M0 architectural review: COMPLETE.** Two HLDs, eleven ADRs, and a ten-property MAPS register are agreed. PR #42 is prepared for human review and merge. No implementation has occurred.
+
+**Still open, requiring a human decision (not resolved by this review):**
+- A specific `stagehand` test issue with known expected results, and the fixture repository/scenario used to satisfy the pilot-sequencing requirement — neither chosen yet (see M0.5).
+- Provisioning a second GitHub bot identity/token for the controller's comments (ADR-0005, ADR-0010) — an account action outside this review's authority.
+- The 44 property-less Quine nodes found during M0.3 measurement — not yet root-caused.
+- Supported CLI authentication and automation for cloud workers (M5), real MAPS/LAPS interfaces (M6), Quine on-disk history/compaction behavior (M0.3's deferred metrics), and concrete permissions/retention settings — unchanged from the original roadmap, still deferred to their respective milestones' audit/measurement steps rather than assumed now.
+
+**Next step, authorized once PR #42 merges: M1.0 only.** Harden the CLI/JSON contract through the full LID methodology (LLD → EARS → MAPS properties already registered → tests → code). M1.1 and all subsequent M1 work remain blocked until M1.0 passes its own acceptance gate — not a parallel start.
+
+**Known limitations of this plan:** based on previously reviewed public MODOK design and selected implementation, plus project owner descriptions; the live Mac mini, current checkout, MAPS/LAPS sources, active subscriptions and runtime database have not been inspected. No source modifications, GitHub issues or PRs have been made by preparing this roadmap.
+
+## References to confirm in M0
+
+- `docs/controller-high-level-design.md` — the agreed Execution Controller plane architecture
+- `docs/adr/` — the decision records produced by the M0 review (0001–0007 first round, 0008–0011 second round)
+- `docs/controller-property-register.md` — critical invariants identified via MAPS
+- MODOK: https://github.com/rocketmark/modok
+- HLD: https://github.com/rocketmark/modok/blob/main/docs/high-level-design.md
+- Quine models: https://github.com/rocketmark/modok/blob/main/src/modok/quine/models.py
+- Ingestion pipeline design: https://github.com/rocketmark/modok/blob/main/docs/llds/ingestion-pipeline.md
+- GitHub ingestion: https://github.com/rocketmark/modok/blob/main/src/modok/ingestion/github.py
+- LID: https://github.com/jszmajda/lid
