@@ -408,3 +408,59 @@ async def test_log_line_includes_workflow_run_counts_when_present(capsys):
     output = capsys.readouterr().out
     assert "2 workflow run(s) checked" in output
     assert "1 expanded" in output
+
+
+# ---------------------------------------------------------------------------
+# SI-JOURNAL-011 — event journal pruning runs each cycle, warns if it prunes
+# ---------------------------------------------------------------------------
+
+
+# @spec SI-JOURNAL-011
+@pytest.mark.asyncio
+async def test_prune_journal_called_each_cycle():
+    fake_config = _config_with_projects([_project(slug="stagehand")])
+    adapter = GitHubPollAdapter()
+
+    with patch("modok.webhook.adapters.github_poll.ModokConfig.load", return_value=fake_config), \
+         patch.dict("os.environ", {"GITHUB_TOKEN": "tok"}), \
+         patch("modok.webhook.adapters.github_poll.GithubIngester", return_value=_mock_ingester()), \
+         patch("modok.webhook.adapters.github_poll.save_last_github_sync"), \
+         patch("modok.webhook.adapters.github_poll.prune_journal", return_value=0) as mock_prune:
+        await adapter._poll_once()
+
+    mock_prune.assert_called_once()
+
+
+# @spec SI-JOURNAL-011
+@pytest.mark.asyncio
+async def test_prune_journal_warning_printed_when_rows_pruned(capsys):
+    fake_config = _config_with_projects([_project(slug="stagehand")])
+    adapter = GitHubPollAdapter()
+
+    with patch("modok.webhook.adapters.github_poll.ModokConfig.load", return_value=fake_config), \
+         patch.dict("os.environ", {"GITHUB_TOKEN": "tok"}), \
+         patch("modok.webhook.adapters.github_poll.GithubIngester", return_value=_mock_ingester()), \
+         patch("modok.webhook.adapters.github_poll.save_last_github_sync"), \
+         patch("modok.webhook.adapters.github_poll.prune_journal", return_value=42):
+        await adapter._poll_once()
+
+    assert "pruned 42 rows" in capsys.readouterr().err
+
+
+# @spec SI-JOURNAL-011
+@pytest.mark.asyncio
+async def test_prune_journal_failure_does_not_block_cycle(capsys):
+    fake_config = _config_with_projects([_project(slug="stagehand")])
+    adapter = GitHubPollAdapter()
+
+    with patch("modok.webhook.adapters.github_poll.ModokConfig.load", return_value=fake_config), \
+         patch.dict("os.environ", {"GITHUB_TOKEN": "tok"}), \
+         patch("modok.webhook.adapters.github_poll.GithubIngester", return_value=_mock_ingester()), \
+         patch("modok.webhook.adapters.github_poll.save_last_github_sync"), \
+         patch(
+             "modok.webhook.adapters.github_poll.prune_journal",
+             side_effect=RuntimeError("disk full"),
+         ):
+        await adapter._poll_once()  # must not raise
+
+    assert "event journal pruning failed" in capsys.readouterr().err

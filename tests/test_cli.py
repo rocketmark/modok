@@ -1074,6 +1074,82 @@ def test_cli_json_schema_version_constant_is_1():
     assert CLI_JSON_SCHEMA_VERSION == 1
 
 
+# ---------------------------------------------------------------------------
+# modok events
+# ---------------------------------------------------------------------------
+
+
+# @spec SI-JOURNAL-012, SI-JOURNAL-013
+def test_events_json_includes_schema_version_and_does_not_ping_quine(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+
+    config_path = write_config(tmp_path / "config.toml")
+    runner = CliRunner()
+
+    # No QuineClient patch at all -- SI-JOURNAL-013 requires this command to
+    # never construct/ping one; if it tried, this test would hang or error
+    # against a real (likely unreachable) Quine instead of returning cleanly.
+    with patch("modok.cli.config.CONFIG_PATH", config_path):
+        with patch("modok.cli.commands.events.read_since") as mock_read:
+            from modok.ingestion.event_journal import JournalReadResult
+
+            mock_read.return_value = JournalReadResult(entries=[], next_cursor=0)
+            result = runner.invoke(
+                cli, ["events", "--project", "stagehand", "--since-cursor", "0", "--json"]
+            )
+
+    assert result.exit_code == 0
+    parsed = json.loads(result.output)
+    assert parsed["schema_version"] == 1
+    assert parsed["project"] == "stagehand"
+    assert parsed["entries"] == []
+
+
+# @spec SI-JOURNAL-012
+def test_events_json_surfaces_gap_and_invalid_cursor_flags(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+    from modok.ingestion.event_journal import JournalReadResult
+
+    config_path = write_config(tmp_path / "config.toml")
+    runner = CliRunner()
+
+    with patch("modok.cli.config.CONFIG_PATH", config_path):
+        with patch(
+            "modok.cli.commands.events.read_since",
+            return_value=JournalReadResult(
+                entries=[], next_cursor=None, gap_detected=True, earliest_available_cursor=50
+            ),
+        ):
+            result = runner.invoke(
+                cli, ["events", "--project", "stagehand", "--since-cursor", "1", "--json"]
+            )
+
+    parsed = json.loads(result.output)
+    assert parsed["gap_detected"] is True
+    assert parsed["earliest_available_cursor"] == 50
+    assert parsed["invalid_cursor"] is False
+
+
+# @spec SI-JOURNAL-014
+def test_events_unknown_project_exits_1(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+
+    config_path = write_config(tmp_path / "config.toml")
+    runner = CliRunner()
+
+    with patch("modok.cli.config.CONFIG_PATH", config_path):
+        with patch("modok.cli.commands.events.read_since") as mock_read:
+            result = runner.invoke(
+                cli, ["events", "--project", "unknown-project", "--since-cursor", "0"]
+            )
+
+    assert result.exit_code == 1
+    mock_read.assert_not_called()
+
+
 # @spec CLI-REC-005
 def test_recall_quine_unreachable_exits_2(tmp_path):
     from click.testing import CliRunner

@@ -16,3 +16,18 @@ def _mock_llm_gateway(request):
         mock_gw.summarise_packet = AsyncMock(return_value="")
         mock_gw.parse_ticket = AsyncMock(return_value=None)
         yield mock_gw
+
+
+@pytest.fixture(autouse=True)
+def _isolate_event_journal(tmp_path, monkeypatch):
+    """Prevent any test from writing to the real ~/.modok/event_journal.db.
+
+    run_ingest_event's customer_issue branch (src/modok/webhook/pipeline.py)
+    calls append_journal_entry() with no explicit path, so it resolves the
+    module-level JOURNAL_PATH default at call time -- redirecting that
+    default here is enough; tests that pass path= explicitly (e.g.
+    tests/test_event_journal.py) are unaffected.
+    """
+    monkeypatch.setattr(
+        "modok.ingestion.event_journal.JOURNAL_PATH", tmp_path / "event_journal.db"
+    )

@@ -1065,6 +1065,61 @@ def test_ingest_event_no_adapter_branching_in_pipeline():
 
 
 # ---------------------------------------------------------------------------
+# SI-JOURNAL-001, SI-JOURNAL-003, SI-JOURNAL-004 — event journal write
+# precedes the Quine write and a journal failure propagates uncaught
+# ---------------------------------------------------------------------------
+
+
+# @spec SI-JOURNAL-001, SI-JOURNAL-003
+def test_customer_issue_branch_journals_before_quine_write():
+    from modok.webhook.server import run_ingest_event
+
+    event = IngestEvent(
+        kind="customer_issue",
+        project_slug="test-project",
+        data=CustomerIssueData(
+            ticket_id="1", summary="issue", raw_text="body", status="open", source_system="github"
+        ),
+    )
+    mock_client = AsyncMock()
+    mock_client.upsert_node = AsyncMock(return_value=None)
+
+    calls: list[str] = []
+    with patch(
+        "modok.webhook.pipeline.append_journal_entry",
+        side_effect=lambda *a, **k: calls.append("journal") or 1,
+    ):
+        mock_client.upsert_node.side_effect = lambda *a, **k: calls.append("quine")
+        run_ingest_event(event, mock_client)
+
+    assert calls == ["journal", "quine"]
+
+
+# @spec SI-JOURNAL-004
+def test_journal_write_failure_propagates_and_skips_quine_write():
+    from modok.webhook.server import run_ingest_event
+
+    event = IngestEvent(
+        kind="customer_issue",
+        project_slug="test-project",
+        data=CustomerIssueData(
+            ticket_id="1", summary="issue", raw_text="body", status="open", source_system="github"
+        ),
+    )
+    mock_client = AsyncMock()
+    mock_client.upsert_node = AsyncMock(return_value=None)
+
+    with patch(
+        "modok.webhook.pipeline.append_journal_entry",
+        side_effect=RuntimeError("disk full"),
+    ):
+        with pytest.raises(RuntimeError, match="disk full"):
+            run_ingest_event(event, mock_client)
+
+    mock_client.upsert_node.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # GHING-MODEL-002 — run_ingest_event passes ticket_kind through to the node
 # ---------------------------------------------------------------------------
 
