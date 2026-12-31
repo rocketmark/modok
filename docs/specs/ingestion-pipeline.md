@@ -86,6 +86,7 @@ See `docs/testing-standard.md` for full definitions.
 
 - [x] **SI-HEAD-001** [U]: The system shall extract H2 and H3 headings from each ingested doc body and represent each as a `DocSection` node carrying the heading text, a slugified identifier, and the line range (line_start, line_end) within the doc. H1 headings shall not be extracted as `DocSection` nodes.
 - [x] **SI-HEAD-002** [U]: For each `DocSection` extracted from a registered doc (doc_type other than `unregistered`), the system shall write a `DESCRIBED_BY` edge from the doc's associated `Feature` node to the `DocSection` node. Unregistered docs have no `Feature` node; their `DocSection` nodes are written without any `DESCRIBED_BY` edge.
+- [x] **SI-UNREG-003** [U]: For each `DocSection` extracted from an unregistered doc, the system shall write a `HAS_SECTION` edge from the doc's `Doc` node to the `DocSection` node, so that sections of unregistered docs are not isolated from their containing doc. When an unregistered doc has no headings, no `HAS_SECTION` edges are written.
 
 ---
 
@@ -111,8 +112,35 @@ See `docs/testing-standard.md` for full definitions.
 ## Node Write Order and Idempotency
 
 - [x] **SI-WRITE-001** [U, C]: The system shall write nodes to Quine in dependency order: Project → ProductArea → Feature → Module → File → Doc → Commit → ErrorSignature → FailureMode → Risk → KnownIssue → Fix → CustomerIssue → ResolutionEvent. `Commit` nodes are written after all `File` nodes so that `TOUCHES` edges can be resolved immediately.
-- [x] **SI-WRITE-002** [P, C]: Running ingestion twice on the same inputs shall produce the same graph state — no duplicate nodes, no duplicate edges, no orphaned nodes from the second run.
+- [x] **SI-WRITE-002** [U]: Running ingestion twice on the same, unchanged inputs shall produce the same graph state — re-asserted against real address-keyed node/edge storage (not call-count assertions alone): no duplicate nodes, no duplicate edges, no orphaned nodes or edges from the second run.
 - [x] **SI-WRITE-003** [U]: When a doc is updated and re-ingested, the system shall re-upsert the full node, replacing all properties with current values from the updated doc. Partial property updates are not permitted; the node must reflect exactly what the current doc declares.
+
+---
+
+## Incremental Reconciliation and Deleted-Document Detection (M3.2)
+
+- [x] **SI-RECON-001** [U]: Before reprocessing a doc, the system shall compute a SHA-256 hash of its current raw content and compare it against the hash stored on the doc's own node (`File` for a registered doc with a feature slug, `Doc` for an unregistered doc). On an exact match, the system shall skip re-parsing, re-upserting, and edge reconciliation for that doc entirely, and shall count it in the ingestion report as skipped-unchanged, distinct from docs processed. A registered doc with no feature slug (and therefore no `File` node to carry a hash) shall never be skipped — it is always reprocessed, matching pre-M3.2 behavior for that case.
+- [x] **SI-RECON-002** [U]: When a registered doc's headings change (added, removed, or renamed) between ingestion runs, the system shall remove the `DESCRIBED_BY` edge from the doc's `Feature` to each `DocSection` no longer present among the doc's current headings, and shall not remove any `DESCRIBED_BY` edge from that `Feature` contributed by a different doc describing the same `Feature`. The underlying `DocSection` node shall not be deleted, only the edge to it.
+- [x] **SI-RECON-003** [U]: When an unregistered doc's headings change between ingestion runs, the system shall remove the `HAS_SECTION` edge from the doc's `Doc` node to each `DocSection` no longer present among the doc's current headings, without deleting the underlying `DocSection` node.
+- [x] **SI-RECON-004** [U]: After the registered and unregistered doc loops complete, the system shall query Quine for the distinct set of `DocSection.doc_path` values for the project and compare it against the complete set of doc paths discovered on disk in this run. For every doc path present in the graph but absent from this run's discovery, the system shall treat it as deleted or renamed away.
+- [x] **SI-RECON-005** [U]: For each doc path identified by SI-RECON-004, the system shall set `status="deleted"` on its `File` or `Doc` node (whichever exists) without deleting the node, and shall reconcile its `DESCRIBED_BY`/`HAS_SECTION` edges to the empty set via the same mechanism as SI-RECON-002/003.
+- [x] **SI-RECON-006** [U]: The deleted-document sweep (SI-RECON-004/005) shall never set `status="deleted"` on a `File` node whose path was reached only via a `modules`/`source_files`/`test_files` registry reference and that has no matching `DocSection.doc_path` entry — source-file lifecycle is out of scope for this mechanism.
+
+---
+
+## Retention Reporting (M3.3)
+
+- [x] **SI-RETAIN-001** [U]: The system shall report a `DocSection` node as orphaned when no `Feature` has a `DESCRIBED_BY` edge to it and no `Doc` has a `HAS_SECTION` edge to it. A `DocSection` with at least one incoming edge of either type shall not be reported.
+- [x] **SI-RETAIN-002** [U]: The retention report shall not modify, delete, or prune any node or edge. It shall be scoped to `DocSection` nodes only — `CustomerIssue`, `KnownIssue`, `Fix`, `ResolutionEvent`, `Investigation`/`InvestigationMilestone`/`FileEscalation`/`RootCauseEscalation`, CI/test-execution history, and dependency history shall never be reported or pruned by this mechanism.
+- [x] **SI-RETAIN-003** [U]: `modok retention-report --project {slug}` shall print the count and identity (doc path, heading slug, heading text) of every orphaned `DocSection` for the project, and with `--json` shall emit the same data as structured JSON via the CLI's standard `json_out` envelope.
+
+---
+
+## Per-Project Metrics (M3.7)
+
+- [x] **SI-METRICS-001** [U]: `collect_project_metrics(client, project_slug)` shall return node counts and edge counts, each grouped by type, scoped to nodes/edges whose source node's `project_slug` matches the given project. It shall issue only `MATCH`/`RETURN` queries and shall not write to the graph.
+- [x] **SI-METRICS-002** [U]: `collect_project_metrics` shall include the project's orphaned-`DocSection` count (per SI-RETAIN-001) as part of its result.
+- [x] **SI-METRICS-003** [U]: `modok metrics --project {slug}` shall print total and per-type node/edge counts and the orphaned-`DocSection` count, and with `--json` shall emit the same data as structured JSON via the CLI's standard `json_out` envelope.
 
 ---
 
@@ -150,4 +178,5 @@ See `docs/testing-standard.md` for full definitions.
 ## Ingestion Report
 
 - [x] **SI-RPT-001** [U]: The system shall emit a structured ingestion report after every run containing: docs processed, nodes written, edges written, warnings count, errors count, LLM proposals count, duration, files ignored (matched ignore patterns — SI-DISC-002), and unregistered docs count (discovered but resolved to no known feature slug — SI-UNREG-002, listed with paths). Ignored and unregistered are separate counts.
+- [x] **SI-RPT-003** [U]: The system shall include, separately from docs processed, a count of docs skipped as unchanged (SI-RECON-001), a count of docs detected as deleted (SI-RECON-004/005), and a count of edges removed by reconciliation (SI-RECON-002/003/005).
 - [x] **SI-RPT-002** [U]: Warnings shall not halt ingestion; errors shall halt ingestion for the affected file and allow ingestion of remaining files to continue.

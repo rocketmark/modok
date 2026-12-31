@@ -32,6 +32,12 @@ class File(QuineNode):
     node_type: Literal["File"]
     project_slug: str
     repo_path: str
+    # M3.2 (SI-RECON-001/005): set only when this File is a registered doc's
+    # own node (_write_nodes_and_edges); unused/None for source-code File
+    # nodes reached via modules/source_files/test_files.
+    content_hash: str | None = None
+    status: str = "active"
+    feature_slug: str | None = None
 
 
 class TestFile(QuineNode):
@@ -47,6 +53,8 @@ class Doc(QuineNode):
     doc_type: str
     feature_slug: str | None = None
     commit_sha: str | None = None
+    content_hash: str | None = None
+    status: str = "active"
 
 
 class DocSection(QuineNode):

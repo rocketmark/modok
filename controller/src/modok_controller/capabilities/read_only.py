@@ -134,6 +134,7 @@ def lid_recall(
         args += ["--feature", feature_slug]
     if module_slug:
         args += ["--module", module_slug]
+    args += ["--json"]  # recall requires this flag to emit JSON; retrieve below does not
     try:
         payload = call_modok_json(args)
     except ModokCliError as exc:

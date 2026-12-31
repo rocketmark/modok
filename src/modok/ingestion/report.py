@@ -15,13 +15,19 @@ class IngestionReport:
     unregistered_count: int = 0
     unregistered_paths: list[str] = field(default_factory=list)
     duration_seconds: float = 0.0
+    docs_skipped_unchanged: int = 0
+    docs_deleted: int = 0
+    edges_reconciled: int = 0
 
     def __str__(self) -> str:
         lines = [
             "Ingestion complete",
             f"  Docs processed:  {self.docs_processed}",
+            f"  Docs unchanged:  {self.docs_skipped_unchanged}",
+            f"  Docs deleted:    {self.docs_deleted}",
             f"  Nodes written:   {self.nodes_written}",
             f"  Edges written:   {self.edges_written}",
+            f"  Edges reconciled:{self.edges_reconciled}",
             f"  Warnings:        {len(self.warnings)}",
             f"  Errors:          {len(self.errors)}",
             f"  LLM proposals:   {self.llm_proposals}",

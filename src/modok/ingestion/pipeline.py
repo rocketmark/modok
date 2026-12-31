@@ -13,6 +13,14 @@ from modok.ingestion.dependency_usage import (
     load_dependency_map_overrides,
     write_file_dependency_usage_edges,
 )
+from modok.ingestion.doc_reconciliation import (
+    compute_content_hash,
+    detect_deleted_docs,
+    get_stored_content_hash,
+    mark_doc_deleted,
+    reconcile_described_by,
+    reconcile_has_section,
+)
 from modok.ingestion.errors import (
     InvalidSlugReferenceError,
     MissingCommitShaError,
@@ -66,12 +74,19 @@ _KNOWN_BLOCK_KINDS = {
 }
 
 
+def _doc_path_str(path: Path, repo_root: Path) -> str:
+    return str(path.relative_to(repo_root)) if path.is_relative_to(repo_root) else str(path)
+
+
 @dataclass
 class IngestionContext:
     project_slug: str = ""
     repo_root: Path = field(default_factory=Path)
     nodes_written: int = 0
     edges_written: int = 0
+    docs_skipped_unchanged: int = 0
+    docs_deleted: int = 0
+    edges_reconciled: int = 0
     _pending: list[dict] = field(default_factory=list)
     _warnings: list[str] = field(default_factory=list)
 
@@ -202,6 +217,7 @@ async def _write_nodes_and_edges(
     client: Any,
     ctx: IngestionContext,
     registry: Any = None,
+    content_hash: str | None = None,
 ) -> None:
     """Build QuineNode models from frontmatter and write them with edges."""
     feature_slug: str = fm.get("feature", "")
@@ -211,7 +227,7 @@ async def _write_nodes_and_edges(
         else ""
     )
     product_area_slug: str | None = fm.get("product_area") or None
-    doc_path_str = str(path.relative_to(repo_root)) if path.is_relative_to(repo_root) else str(path)
+    doc_path_str = _doc_path_str(path, repo_root)
 
     # --- Feature node ---
     if feature_slug:
@@ -319,6 +335,8 @@ async def _write_nodes_and_edges(
             node_type="File",
             project_slug=project_slug,
             repo_path=doc_path_str,
+            content_hash=content_hash,
+            feature_slug=feature_slug,
         )
         await client.upsert_node(doc_file_node)
         ctx.nodes_written += 1
@@ -335,6 +353,7 @@ async def _write_nodes_and_edges(
 
     # --- DocSection nodes + DESCRIBED_BY edges (SI-HEAD-001, SI-HEAD-002) ---
     if feature_slug:
+        current_heading_slugs: list[str] = []
         for heading_text, heading_slug, line_start, line_end in headings:
             section_node = DocSection(
                 node_type="DocSection",
@@ -348,12 +367,16 @@ async def _write_nodes_and_edges(
             )
             await client.upsert_node(section_node)
             ctx.nodes_written += 1
-            await client.write_edge_by_parts(
-                ("feature", project_slug, feature_slug),
-                "DESCRIBED_BY",
-                ("doc-section", project_slug, doc_path_str, heading_slug),
-            )
-            ctx.edges_written += 1
+            current_heading_slugs.append(heading_slug)
+
+        # SI-RECON-002: rebuild this doc's DESCRIBED_BY contribution without
+        # disturbing edges contributed by any other doc describing the same
+        # Feature (replaces the old per-heading write_edge_by_parts call).
+        removed = await reconcile_described_by(
+            client, project_slug, feature_slug, doc_path_str, current_heading_slugs
+        )
+        ctx.edges_written += len(current_heading_slugs)
+        ctx.edges_reconciled += removed
 
 
 async def _write_known_issue_block(
@@ -482,6 +505,17 @@ async def ingest_doc(
 
     content = path.read_text(encoding="utf-8", errors="replace")
 
+    # SI-RECON-001: skip entirely when content is unchanged since last ingest.
+    # Only possible for a doc with a feature_slug -- that's the only case
+    # with a File node to carry the stored hash.
+    doc_path_str = _doc_path_str(path, repo_root)
+    new_hash = compute_content_hash(content)
+    if feature_slug:
+        stored_hash = await get_stored_content_hash(client, ("file", project_slug, doc_path_str))
+        if stored_hash == new_hash:
+            ctx.docs_skipped_unchanged += 1
+            return True
+
     # SI-BLOCK-001/002/003: parse and write MODOK block facts (always score=1.00)
     blocks = parse_modok_blocks(content)
     valid_blocks, block_warnings, _ = process_modok_blocks(blocks)
@@ -503,7 +537,8 @@ async def ingest_doc(
 
     # SI-WRITE-001: write nodes and edges in dependency order
     await _write_nodes_and_edges(
-        fm, path, project_slug, repo_root, headings, client, ctx, registry=registry
+        fm, path, project_slug, repo_root, headings, client, ctx,
+        registry=registry, content_hash=new_hash,
     )
 
     return True
@@ -523,6 +558,15 @@ async def ingest_doc_unregistered(
     commit_sha = get_commit_sha(path)
     doc_path_str = str(path)
 
+    content = path.read_text(encoding="utf-8", errors="replace")
+    new_hash = compute_content_hash(content)
+
+    # SI-RECON-001: skip entirely when content is unchanged since last ingest.
+    stored_hash = await get_stored_content_hash(client, ("doc", project_slug, doc_path_str))
+    if stored_hash == new_hash:
+        ctx.docs_skipped_unchanged += 1
+        return
+
     doc_node = Doc(
         node_type="Doc",
         project_slug=project_slug,
@@ -530,13 +574,13 @@ async def ingest_doc_unregistered(
         doc_type="unregistered",
         feature_slug=None,
         commit_sha=commit_sha,
+        content_hash=new_hash,
     )
     await client.upsert_node(doc_node)
     ctx.nodes_written += 1
 
-    content = path.read_text(encoding="utf-8", errors="replace")
     headings = parse_headings(content)
-
+    current_heading_slugs: list[str] = []
     for heading_text, heading_slug, line_start, line_end in headings:
         section_node = DocSection(
             node_type="DocSection",
@@ -550,14 +594,16 @@ async def ingest_doc_unregistered(
         )
         await client.upsert_node(section_node)
         ctx.nodes_written += 1
-        # SI-HEAD-002: no DESCRIBED_BY edge (no Feature node)
-        # SI-UNREG-003: Doc→DocSection containment edge so sections aren't isolated
-        await client.write_edge_by_parts(
-            ("doc", project_slug, doc_path_str),
-            "HAS_SECTION",
-            ("doc-section", project_slug, doc_path_str, heading_slug),
-        )
-        ctx.edges_written += 1
+        current_heading_slugs.append(heading_slug)
+
+    # SI-HEAD-002: no DESCRIBED_BY edge (no Feature node)
+    # SI-UNREG-003 / SI-RECON-003: Doc→DocSection containment edges,
+    # reconciled to exactly this doc's current heading set.
+    removed = await reconcile_has_section(
+        client, project_slug, doc_path_str, current_heading_slugs
+    )
+    ctx.edges_written += len(current_heading_slugs)
+    ctx.edges_reconciled += removed
 
 
 def _validate_commit_sha_yaml(path: Path, kind: str) -> None:
@@ -786,6 +832,19 @@ async def run_ingestion(
         except Exception as exc:
             report.errors.append(f"{record.path}: {exc}")
 
+    # SI-RECON-004/005: full discovery-set diff, once per run, after both doc
+    # loops have seen everything currently on disk.
+    discovered_paths = {_doc_path_str(r.path, repo_root) for r in registered} | {
+        str(r.path) for r in unregistered
+    }
+    deleted_paths = await detect_deleted_docs(client, project_slug, discovered_paths)
+    for doc_path in deleted_paths:
+        try:
+            await mark_doc_deleted(client, project_slug, doc_path)
+            ctx.docs_deleted += 1
+        except Exception as exc:
+            report.warnings.append(f"deleted-doc reconciliation failed for {doc_path}: {exc}")
+
     # @spec DEPG-USAGE-001 — runs once, after the per-doc loop above, from the
     # already-captured code map (docs/llds/dependency-graph-ingestion.md
     # § File-to-Dependency Usage Mapping). A missing code map is a silent
@@ -802,6 +861,9 @@ async def run_ingestion(
     report.edges_written = ctx.edges_written
     report.pending_items = ctx.pending_count
     report.warnings.extend(ctx._warnings)
+    report.docs_skipped_unchanged = ctx.docs_skipped_unchanged
+    report.docs_deleted = ctx.docs_deleted
+    report.edges_reconciled = ctx.edges_reconciled
     report.duration_seconds = time.monotonic() - t0
 
     if ctx._pending:

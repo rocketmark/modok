@@ -22,6 +22,8 @@ from modok.cli.commands.search import search_cmd
 from modok.cli.commands.list import list_cmd
 from modok.cli.commands.diagnose import diagnose_cmd
 from modok.cli.commands.events import events_cmd
+from modok.cli.commands.retention_report import retention_report_cmd
+from modok.cli.commands.metrics import metrics_cmd
 from modok.cli.commands.quine import quine_cmd
 from modok.cli.commands.serve import serve_command
 from modok.cli.commands.stream import stream_cmd
@@ -91,6 +93,8 @@ cli.add_command(search_cmd, name="search")
 cli.add_command(list_cmd, name="list")
 cli.add_command(diagnose_cmd, name="diagnose")
 cli.add_command(events_cmd, name="events")
+cli.add_command(retention_report_cmd, name="retention-report")
+cli.add_command(metrics_cmd, name="metrics")
 cli.add_command(quine_cmd, name="quine")
 cli.add_command(serve_command, name="serve")
 cli.add_command(stream_cmd, name="stream")

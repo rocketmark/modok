@@ -488,8 +488,11 @@ Every ingestion run emits a structured report:
 ```
 Ingestion complete
   Docs processed:  24
+  Docs unchanged:  19
+  Docs deleted:    1
   Nodes written:   312
   Edges written:   487
+  Edges reconciled: 3
   Warnings:        2
     - docs/lld/shtp.md: source_file 'agent/src/old_shtp.c' not found on disk
     - docs/lld/shtp.md: feature 'shtp-v1' not in feature registry
@@ -503,10 +506,80 @@ Ingestion complete
 
 Warnings do not halt ingestion. Errors do.
 
+## Incremental Reconciliation and Deleted-Document Detection (M3.2)
+
+*Diagnostic plane. `MODOK-Evolution-Plan.md` § M3.2, driven by the M3.1 audit's confirmed gaps: no change-detection before processing, no stale-`DocSection` removal on heading rename/deletion, no deleted-document detection. See `docs/adr/` two-plane ADRs for why this stays entirely inside `src/modok/ingestion/` — no controller-plane involvement.*
+
+**Skip-unchanged via content hash.** Every doc's raw content is hashed (`sha256`) before any parsing work. For a registered doc, the hash is stored on its own `File` node (`idFrom('file', project_slug, doc_path)`) — the node `_write_nodes_and_edges` already creates for the doc itself. For an unregistered doc, the hash is stored on its `Doc` node. Before reprocessing, the stored hash is read back and compared; an exact match skips the doc entirely for this run (no re-parse, no re-upsert, no edge reconciliation — unchanged content cannot have changed headings). A doc without a feature slug has no `File` node to carry a hash and is therefore never skipped — a known, narrow limitation, not a correctness gap (it is simply never optimized, always reprocessed, same as before M3.2).
+
+**Stale-edge reconciliation, not stale-node deletion.** A heading rename or removal changes which `DocSection` nodes a doc currently describes. M3.1 found `replace_edges_by_parts` unsuitable used naively here: it deletes *all* edges of a type from its source node, but a `Feature` can have `DESCRIBED_BY` edges contributed independently by more than one doc (its HLD, LLD, and spec each contribute headings). M3.2 resolves this by reading the `Feature`'s **complete current** `DESCRIBED_BY` target set first, splitting it into "contributed by this doc" (dropped) and "contributed by any other doc" (retained unconditionally), then calling `replace_edges_by_parts` once with retained + this-doc's-current-headings as the full target list. This is the existing primitive, used correctly: because it deletes everything from the source first and recreates only the given list, there is no duplication risk, and no doc's contribution is touched except the one being reconciled. The underlying `DocSection` node is never deleted — only the edge pointing to it — consistent with "graph cleanup starts non-destructive" and the audit's finding that no code in this codebase has ever deleted a Quine node.
+
+For the unregistered-doc path, the same idea applies to `Doc -[HAS_SECTION]-> DocSection`, but simpler: the source node (`Doc`) is already uniquely keyed by `doc_path`, so there is no cross-doc retention step — the full target list for a given run *is* that doc's current heading set.
+
+**Deleted-document detection.** `run_ingestion` already knows, from this run's `discover_docs` call, the complete current set of doc paths on disk. Querying Quine for `DISTINCT DocSection.doc_path` for the project gives the complete set of doc paths Quine currently has evidence for. Any path in the graph's set but not in this run's discovered set is a deleted (or renamed-away) document — mirroring `reconcile_deleted_tickets`'s discipline of a full, unfiltered sweep being the only way to positively confirm absence (an incremental/since-filtered check can only prove presence, never confirm deletion). For each such path: its `File` or `Doc` node (whichever exists) is flipped to `status="deleted"` — the exact `CustomerIssue.status`/`RootCauseEscalation.status` precedent, never a node delete — and its `DocSection` edges are reconciled down to the empty set via the same mechanism above (a deleted doc describes zero current headings).
+
+**Module layout** (`src/modok/ingestion/doc_reconciliation.py`):
+
+```python
+def compute_content_hash(content: str) -> str: ...
+async def get_stored_content_hash(client, node_parts: tuple[str, ...]) -> str | None: ...
+async def reconcile_described_by(client, project_slug, feature_slug, doc_path, current_heading_slugs) -> int: ...  # returns edges removed
+async def reconcile_has_section(client, project_slug, doc_path, current_heading_slugs) -> int: ...
+async def detect_deleted_docs(client, project_slug, discovered_doc_paths: set[str]) -> list[str]: ...
+async def mark_doc_deleted(client, project_slug, doc_path) -> None: ...
+```
+
+`pipeline.py` integration: `ingest_doc` and `ingest_doc_unregistered` each compute the content hash immediately after reading the file, compare against the stored value, and return early on a match (counted in the ingestion report as `docs_skipped_unchanged`, distinct from `docs_processed`). `_write_nodes_and_edges`'s `DocSection` loop (SI-HEAD-001/002) now ends with a single `reconcile_described_by` call instead of writing one `DESCRIBED_BY` edge per heading inline; `ingest_doc_unregistered` is restructured the same way for `HAS_SECTION`. `run_ingestion` calls `detect_deleted_docs` once, after both the registered and unregistered loops, using the union of paths from both result lists as the discovered set; `mark_doc_deleted` is called for each path found missing.
+
+**What this does not attempt.** Heading-level rename tracking (recognizing that a renamed heading is "the same" section under a new slug) is out of scope — a `DocSection`'s identity is its `heading_slug`, derived from heading text; a rename produces a new logical ID and orphans the old one, reconciled away as above. Source-file lifecycle (a `File` node for actual source code, as opposed to a doc's own `File` node) is explicitly out of scope — `status` only gets set on doc-identified nodes (those with at least one `DocSection.doc_path` match), never on a `File` node reached only via `source_files`/`test_files`. Orphaned `DocSection` nodes themselves (edges removed, node still present) are not reported or pruned here — that is M3.3's job, read-only in its own milestone slice.
+
+## Retention Reporting (M3.3)
+
+*Diagnostic plane. `MODOK-Evolution-Plan.md` § M3.3: reporting-only orphan/retention previews, distinguishing a reconstructable repository index from historical investigation/trigger evidence. No pruning is enabled in this milestone — "graph cleanup starts non-destructive."*
+
+**Why orphans exist at all, after M3.2.** M3.2's reconciliation deliberately removes only the *edge* to a `DocSection` whose heading was renamed or removed (or whose whole doc was deleted) — never the `DocSection` node itself (see § Incremental Reconciliation above). The node persisting with zero incoming edges is the expected, intentional result, not a bug. M3.3 makes that residue visible instead of letting it accumulate silently.
+
+**What "orphaned" means here, precisely.** A `DocSection` is orphaned when no `Feature` has a `DESCRIBED_BY` edge to it *and* no `Doc` has a `HAS_SECTION` edge to it. `find_orphaned_doc_sections` (`src/modok/ingestion/retention_report.py`) computes this with three plain scans — all `DocSection`s for the project, every current `DESCRIBED_BY` target, every current `HAS_SECTION` target — and a set difference in Python, the same style as `detect_deleted_docs` (M3.2) and `reconcile_deleted_tickets`, rather than relying on Quine's `OPTIONAL MATCH` support for a "no incoming edge" pattern.
+
+**Reconstructable index vs. historical evidence — the boundary this milestone stays inside.** `File`, `Doc`, `DocSection`, `Feature`, and `Module` are *reconstructable*: every fact they carry is re-derived from the current repository by re-running ingestion, so a future pruning decision about them only risks re-ingestion cost, never information loss. `CustomerIssue`, `KnownIssue`, `Fix`, `ResolutionEvent`, `Investigation`/`InvestigationMilestone`/`FileEscalation`/`RootCauseEscalation`, `WorkflowRun`/`WorkflowJob`/`WorkflowJobStep`/`TestExecution`/`TestFailure`, and the `Dependency*` node family are *historical evidence* — each represents something that happened once (a ticket was filed, a CI run occurred, an investigation reached a conclusion) and cannot be reconstructed from the repository's current state if lost. `find_orphaned_doc_sections` only ever scans the first group; this milestone does not define, and does not need, an orphan concept for the second group at all — retention policy for grow-only historical evidence (flagged as an M3.1 finding, out of M3.2/M3.3's doc-focused scope) is a separate, later decision with its own justification, not something this reporting mechanism should pre-empt.
+
+**No pruning implemented.** `find_orphaned_doc_sections` and the `modok retention-report` CLI command are read-only: they report counts and identities, and modify nothing. This satisfies the Evolution Plan's requirement that any *tested cleanup* (not present in this milestone at all) would need measured justification and an explicit backup step before being enabled — there is nothing here to justify yet, by design.
+
+## Per-Project Metrics (M3.7)
+
+*Both planes. `MODOK-Evolution-Plan.md` § M3.7: node/edge counts, stale references, ingestion writes, disk/RSS, packet token distribution, retrieval latency — measured against the real enrolled project (`stagehand`), read-only, same pattern as M0.3.*
+
+**What `modok metrics --project {slug} [--json]` measures (diagnostic plane, this LLD's scope).** Node counts by type and edge counts by type, both scoped to the project (`src/modok/ingestion/metrics.py`, reusing M3.3's `find_orphaned_doc_sections` for the stale-reference count). All three are plain `MATCH`/`RETURN count(...)` queries — read-only, nothing written, same discipline as every other reporting mechanism this milestone built.
+
+**What this command does not measure, and why that's a separate, non-CLI benchmark.** Disk/RSS belong to the Quine *process*, not the graph data — measured the same way M0.3 did, by starting Quine, running `du`/`ps` against its real PID, and stopping it afterward, not by a new always-on monitoring feature. Retrieval latency (M3.4's `compile_context`) and packet token distribution (M3.5's `pack_work_packet`) are controller-plane concerns with no CLI surface of their own yet; they were measured directly via Python against the real `stagehand` repository and ticket set for this milestone's gate, the same "start read-only, measure, stop" discipline, not a new permanent benchmarking tool — building one before a second caller needs it would be exactly the unwarranted-complexity this project has consistently avoided.
+
+**Real measurement results (captured this milestone, against the real enrolled `stagehand` project):**
+
+| Metric | Value | Notes |
+|---|---|---|
+| Total nodes | 3,210 | Unchanged since M0.3's snapshot — no re-ingest has run against `stagehand` since. |
+| Total edges | 3,898 | Unchanged since M0.3's snapshot, for the same reason. |
+| Orphaned `DocSection`s | 0 | Expected: M3.2's reconciliation has not yet been exercised against a real edit to `stagehand`'s docs. |
+| Quine on-disk size | 17 MB | M0.3 measured 18 MB; effectively unchanged. |
+| Quine JVM RSS | 1.6 GB | M0.3 measured ~988 MB; point-in-time variance (JVM warm-up/GC state), not a regression — same caveat M0.3 itself noted about single-sample RSS readings. |
+| `compile_context` latency | 1.55–1.72s (n=2, avg 1.65s) | Measured against two real tickets whose anchor resolution needed no local LLM call. Three other real tickets could not be measured — the local oMLX backend (`127.0.0.1:8000`) was not running at measurement time; this is an environment-availability fact, not a MODOK defect, and is reported rather than worked around. |
+| Work-packet "required" token total | ~147,500 tokens per ticket (two tickets measured, each with 24 required references) | **The real finding of this measurement**, below. |
+
+**The real finding: "every rung 1–2 reference is required" does not scale to whole-file inclusion.** M3.5's packer treats every reference from the anchor/LID-registry rungs as required, and a `File`/`TestFile` reference (unlike a `DocSection`, which is line-range-sliced) is read in full. Against real `stagehand` tickets, two single markdown docs (`docs/specs/client-ui-pyside6-specs.md`, `docs/llds/client-ui-pyside6.md`, ~24,900 and ~24,843 tokens respectively) accounted for roughly a third of a 147,534-token required-evidence total by themselves — comfortably exceeding a typical small-model context budget on their own, before any other evidence is even considered. Packing against this project with the realistic budgets actually tried (8,000, 32,000, even 60,000 tokens) raised `WorkPacketTooLargeError` every time — correctly, per the spec (CTRL-WP-003), but it demonstrates that the current required/optional split (every anchor/registry reference required, only MAPS/LAPS optional — see `docs/llds/ctrl-work-packet.md`) is too coarse once real, large documentation files are in play. This is recorded as a residual gap for M3.5's own Decisions & Alternatives (a "weighted/ranked reference priority" was already flagged there as deferred, pre-emptively, before this measurement confirmed it's needed) rather than fixed reactively here — M3.7's job is to measure and report honestly, not to re-open M3.5's design mid-report.
+
 ## Decisions & Alternatives
 
 | Decision | Chosen | Alternatives Considered | Rationale |
 |---|---|---|---|
+| Metrics scope at M3.7 | Node/edge counts + orphan count via one CLI command; disk/RSS/latency/packet-size via direct one-time measurement, not new tooling | A single `modok metrics` command that also shells out to measure disk/RSS and invokes the controller to measure latency/packet size | Disk/RSS belong to a process lifecycle the diagnostic-plane CLI doesn't own (`modok quine start`/`stop` already does); controller-plane latency/packet metrics would require the CLI to depend on `modok_controller`, inverting the two-plane boundary (ADR-0001) for a measurement convenience |
+| Orphan detection mechanism | Three plain scans + Python set difference | `OPTIONAL MATCH` for a "no incoming edge" pattern in one query | Matches M3.2/`reconcile_deleted_tickets`'s existing style exactly; `OPTIONAL MATCH` is used elsewhere in this codebase (`recall.py`) so it was a real option, but the plain-scan style keeps this module's test surface (and its `FakeGraphClient` support) consistent with everything else just written in M3.2 |
+| Pruning in M3.3 | Not implemented at all | A pruning function gated behind a flag, off by default | A flag that exists but defaults off is still a path toward enabling it without the "measured justification" step the Evolution Plan requires; not building it yet is the more honest non-destructive stance |
+| Scope: reconstructable nodes only | `DocSection` (via `File`/`Doc` ownership) exclusively | A generic orphan-detector parameterized over node type, covering historical-evidence types too | Historical-evidence types are grow-only by design (M3.1 finding) and have no reconstructable-from-source fallback; building a generic mechanism now would invite applying it somewhere the "orphan" concept doesn't actually mean "safe to eventually prune" |
+| Unchanged-doc skip mechanism | SHA-256 content hash stored on the doc's own node (`File`/`Doc`), compared before reprocessing | File mtime; separate manifest DB; always reprocess | Content hash is immune to touch-without-edit (mtime) and needs no new durable store (pointer-first: the hash lives on the node it already describes) |
+| Stale `DESCRIBED_BY` edge removal | Read `Feature`'s full current target set, retain other docs' contributions, rebuild via existing `replace_edges_by_parts` | A new per-doc-scoped `DELETE` Cypher query; a new "owner" property on each edge | Reuses an already-correct, already-tested primitive instead of inventing new deletion semantics; naive `replace_edges_by_parts` was rejected specifically because it does not account for multiple docs contributing to one `Feature` |
+| Deleted-document detection | Full discovery-set diff against `DISTINCT DocSection.doc_path`, once per `run_ingestion` call | Track a separate "last seen" timestamp per doc; rely on git deletion events | Mirrors `reconcile_deleted_tickets`'s existing, already-accepted full-sweep pattern; no new tracking state needed beyond what's already in the graph |
+| Deleted/renamed doc disposition | Flip `status="deleted"` on the existing `File`/`Doc` node; never delete the node | Delete the node; leave it untouched with no signal | Matches the `CustomerIssue`/`RootCauseEscalation` status-flip precedent exactly; "graph cleanup starts non-destructive" forecloses node deletion in this milestone |
+| Orphaned `DocSection` nodes after edge removal | Left in place, unreported, deferred to M3.3 | Delete immediately; report immediately | M3.2's scope is reconciliation correctness, not retention policy; M3.3 is the user-specified home for reporting-only previews |
 | Doc discovery model | Three-tier: arrow index → path inference → unregistered | Frontmatter-required; LLM-parsed discovery | Arrow index is already maintained for LID workflow; path inference covers the 90% case; unregistered surfaces gaps without blocking ingestion |
 | Frontmatter role | Override only; no fields required when convention applies | Always required; always optional | Required frontmatter was duplicating data already in the arrow index and registries; making it override-only eliminates that maintenance burden while keeping explicit control available |
 | Unregistered doc type | Ingest as bare Doc node; surface in report | Skip silently; error; require frontmatter | Silent skip hides gaps; errors block ingestion for legitimate WIP docs; unregistered keeps graph complete and makes the gap visible |
@@ -542,12 +615,12 @@ Warnings do not halt ingestion. Errors do.
 7. ✅ Registry location — in-repo `registries/` directory, version-controlled.
 8. ✅ Frontmatter role — override only; three-tier discovery makes frontmatter optional for convention-following docs.
 9. ✅ Git history scope — registered source/doc files only; default 6 months / 500 commits; `--full` for bootstrap.
+10. ✅ Incremental ingestion (M3.2) — content-hash skip for unchanged docs, stale-`DESCRIBED_BY`/`HAS_SECTION` edge reconciliation on heading rename/removal, and full discovery-set-diff deleted-document detection. See § Incremental Reconciliation and Deleted-Document Detection (M3.2).
 
 ### Deferred
 1. **Edge write order within a node** — SI-WRITE-001 mandates node write order; edge writes within a single node's context follow the order of the edge vocabulary table in the Quine client LLD. Not specified further; deterministic by construction from the model.
 2. **Property caching risk** — SI-WRITE-003 requires full node re-upsert on re-ingest. The guard is that node objects must always be regenerated from the current doc, never cached from a prior parse. Enforce in code review, not in a spec.
 3. **CI/CD sync to Mac mini** — when the Mac mini becomes the shared instance, a CI step will push ingestion runs to it. Mechanism (SSH + modok CLI, or a MODOK HTTP ingest endpoint) TBD.
-2. **Incremental ingestion** — currently re-ingests all files on every run. For large doc trees, a file hash cache would skip unchanged files. Not needed at stagehand's doc volume.
 3. **Multi-repo projects** — a project whose docs and code span multiple repos. Registry paths and file validation would need to be repo-relative. Deferred until a concrete case arises.
 4. **LLM proposal review UX** — the CLI review prompt is one field at a time. For docs with many missing fields this could be slow. A batch review mode (show all proposals, approve/reject interactively) may be needed.
 5. **Git commit filter — test_files** — SI-GIT-004's registered-file filter covers `source_files` and arrow doc paths but not `test_files`. Commits that add or modify tests are currently invisible to the feature graph. If queries like "what commits added tests for pi-agent?" are needed, add `test_files` paths to the filter scope.
@@ -560,3 +633,5 @@ Warnings do not halt ingestion. Errors do.
 - `docs/llds/ingestion-pipeline-notes.md` — pre-draft notes
 - `docs/testing-standard.md` — test level conventions
 - `docs/modok-setup-brainstorm.md` §5 — original parser design
+- `MODOK-Evolution-Plan.md` § M3.2 — incremental reconciliation requirements driving the section above
+- `src/modok/ingestion/github.py` `reconcile_deleted_tickets` — the status-flip and full-sweep precedent M3.2's deleted-document detection mirrors

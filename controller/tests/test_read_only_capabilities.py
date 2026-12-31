@@ -172,7 +172,7 @@ def test_lid_recall_calls_modok_cli_and_returns_payload():
         result = lid_recall("stagehand", feature_slug="shtp-receiver")
 
     mock_call.assert_called_once_with(
-        ["recall", "--project", "stagehand", "--feature", "shtp-receiver"]
+        ["recall", "--project", "stagehand", "--feature", "shtp-receiver", "--json"]
     )
     assert result.data == fake_payload
 
