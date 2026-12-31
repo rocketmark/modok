@@ -1,10 +1,12 @@
 """Orchestrator -- ties the Candidate-Event Consumer (M1.2b) and the Run
-Ledger & Authorization Gate (M1.3) into one resumable cycle. M1 has no AI
-and no capability registry yet (M2) -- "execution" here is a deterministic
-no-op, proving the mechanism (resumability, idempotency, no duplicate
-side effects) before M2 gives it anything real to do.
+Ledger & Authorization Gate (M1.3) into one resumable cycle. M1 proved the
+mechanism (resumability, idempotency, no duplicate side effects) with a
+deterministic no-op standing in for EXECUTING/VERIFYING; M4.4 replaces
+those no-ops with real work (modok_controller.execution) -- compile
+context, invoke the worker, validate, apply, test, with bounded repairs
+resumed through the existing RETRY_WAIT state rather than a new mechanism.
 
-@spec CTRL-ORCH-001 through CTRL-ORCH-008
+@spec CTRL-ORCH-001 through CTRL-ORCH-009, CTRL-EXEC-009, CTRL-EXEC-010
 """
 
 from __future__ import annotations
@@ -14,17 +16,30 @@ from pathlib import Path
 from typing import Callable
 
 from modok_controller.candidate_events import candidates_for_project, consume_once
+from modok_controller.draft_pr import GitHubPrApi, ProductionExecutionDisabledError, open_draft_pr
+from modok_controller.execution import (
+    MAX_REPAIR_ATTEMPTS,
+    StepResult,
+    build_task_result,
+    run_executing_step as _default_run_executing_step,
+    run_verifying_step as _default_run_verifying_step,
+)
+from modok_controller.github_api import HttpGitHubApi
 from modok_controller.modok_cli import call_modok_json
 from modok_controller.policy import ProjectPolicy
 from modok_controller.run_ledger import (
     LiveIssueState,
     TERMINAL_STATES,
     authorize,
+    block_run,
     check_before_execution,
     create_run_from_candidate,
+    fail_run,
     get_run,
+    increment_retry_count,
     transition,
 )
+from modok_controller.worktree import cleanup_worktree, worktree_handle_for
 
 
 @dataclass(frozen=True)
@@ -55,13 +70,22 @@ def _advance_run(
     policy: ProjectPolicy,
     live_state_fetch: Callable[[dict], LiveIssueState],
     path: Path | None,
+    *,
+    run_executing_step_fn: Callable[..., StepResult] = _default_run_executing_step,
+    run_verifying_step_fn: Callable[..., StepResult] = _default_run_verifying_step,
+    build_task_result_fn: Callable[..., object] = build_task_result,
+    github_api_fn: Callable[[], GitHubPrApi] = HttpGitHubApi,
 ) -> None:
     """Drive a run forward from wherever it currently is -- never re-doing
     a step already committed, never skipping a run that stopped partway
     through (CTRL-ORCH-003, CTRL-ORCH-006). Raises LiveFetchError, leaving
     the run's state untouched, if the live fetch itself fails -- the
     caller (run_cycle) isolates that to this one run, never the whole
-    cycle (CTRL-ORCH-008)."""
+    cycle (CTRL-ORCH-008). run_executing_step_fn/run_verifying_step_fn are
+    injectable (M4.4) -- same DI convention as modok_call/live_state_fetch
+    -- so tests of this module's own resumability/idempotency logic don't
+    need a real worktree, model call, or git repo; modok_controller.
+    execution's own tests cover what these functions actually do."""
     run = get_run(run_id, path=path)
     assert run is not None
     state = run["state"]
@@ -82,23 +106,100 @@ def _advance_run(
             return
         state = get_run(run_id, path=path)["state"]  # now EXECUTING
 
-    # M1: no capability registry yet (M2) -- the "execution" step is a
-    # deterministic no-op. Re-check the gate at this call boundary too,
-    # per ADR-0009's "every capability/worker-call boundary" requirement,
-    # even though there is no real call here yet to gate.
+    # M4.4: RETRY_WAIT->EXECUTING happens on the NEXT call, not within this
+    # one -- a deliberate pause between repair attempts, not an internal
+    # loop one crashed process could abandon mid-repair.
+    if state == "RETRY_WAIT":
+        transition(run_id, "EXECUTING", reason="retrying", path=path)
+        return
+
+    # M4.4: real execution, replacing M1's deterministic no-op. A project
+    # with no local_repo_path configured cannot reach real work at all --
+    # a deliberate extra safety rail on top of "production execution
+    # disabled pending #45," not a gap.
     if state == "EXECUTING":
         outcome = check_before_execution(run_id, _fetch_live(live_state_fetch, run), path=path)
         if outcome.blocked:
             return
-        transition(run_id, "VERIFYING", reason="no-op execution complete (M1)", path=path)
+
+        if policy.local_repo_path is None:
+            block_run(run_id, "no local_repo_path configured for this project", path=path)
+            return
+
+        if run["retry_count"] >= MAX_REPAIR_ATTEMPTS:
+            fail_run(run_id, "exhausted repair attempts without a passing patch", path=path)
+            _cleanup_run_worktree(run, policy, path=path)
+            return
+
+        exec_result = run_executing_step_fn(run, policy.local_repo_path, db_path=path)
+
+        if exec_result.outcome == "blocked":
+            block_run(run_id, exec_result.reason, path=path)
+            _cleanup_run_worktree(run, policy, path=path)
+            return
+        if exec_result.outcome == "retry":
+            increment_retry_count(run_id, path=path)
+            transition(run_id, "RETRY_WAIT", reason=exec_result.reason, path=path)
+            return
+
+        transition(run_id, "VERIFYING", reason=exec_result.reason, path=path)
         state = "VERIFYING"
 
     if state == "VERIFYING":
-        transition(run_id, "REVIEW_READY", reason="no-op verification passed (M1)", path=path)
-        state = "REVIEW_READY"
+        verify_result = run_verifying_step_fn(run)
 
+        if verify_result.outcome == "advance":
+            transition(run_id, "REVIEW_READY", reason=verify_result.reason, path=path)
+            state = "REVIEW_READY"
+        else:
+            run = get_run(run_id, path=path)  # retry_count may have moved since EXECUTING
+            if run["retry_count"] >= MAX_REPAIR_ATTEMPTS:
+                fail_run(run_id, verify_result.reason, path=path)
+                _cleanup_run_worktree(run, policy, path=path)
+                return
+            increment_retry_count(run_id, path=path)
+            transition(run_id, "RETRY_WAIT", reason=verify_result.reason, path=path)
+            return
+
+    # M4.5: open a draft PR before marking COMPLETED -- "completed" for
+    # this gate means "turned into a draft PR," not just "tests passed."
+    # PRODUCTION_EXECUTION_ENABLED stays False pending #45; a run simply
+    # stays at REVIEW_READY (not an error, not BLOCKED) until it flips --
+    # the next cycle after it does picks this run up automatically.
     if state == "REVIEW_READY":
+        task_result = build_task_result_fn(run)
+        head_branch = f"modok-run/{run_id}"
+        try:
+            open_draft_pr(
+                run_id,
+                policy.repo,
+                run["ticket_id"],
+                head_branch,
+                policy.allowed_branch,
+                task_result,
+                github_api_fn(),
+                path=path,
+            )
+        except ProductionExecutionDisabledError:
+            return
         transition(run_id, "COMPLETED", path=path)
+        _cleanup_run_worktree(run, policy, path=path)
+
+
+def _cleanup_run_worktree(run: dict, policy: ProjectPolicy, *, path: Path | None) -> None:
+    """Best-effort: a run reaching a terminal state always tries to free
+    its worktree, but a cleanup failure (e.g. the worktree was never
+    created because EXECUTING blocked before creating one) must not mask
+    the actual terminal-state transition that already committed."""
+    if policy.local_repo_path is None:
+        return
+    handle = worktree_handle_for(run["run_id"], run["pinned_content_hash"])
+    if not handle.path.exists():
+        return
+    try:
+        cleanup_worktree(handle, policy.local_repo_path, path=path)
+    except Exception:
+        pass
 
 
 def run_cycle(
@@ -108,6 +209,10 @@ def run_cycle(
     modok_call: Callable[[list[str]], dict] = call_modok_json,
     live_state_fetch: Callable[[dict], LiveIssueState],
     path: Path | None = None,
+    run_executing_step_fn: Callable[..., StepResult] = _default_run_executing_step,
+    run_verifying_step_fn: Callable[..., StepResult] = _default_run_verifying_step,
+    build_task_result_fn: Callable[..., object] = build_task_result,
+    github_api_fn: Callable[[], GitHubPrApi] = HttpGitHubApi,
 ) -> CycleResult:
     # @spec CTRL-ORCH-001
     consume_result = consume_once(project_slug, policy, path=path, modok_call=modok_call)
@@ -134,7 +239,16 @@ def run_cycle(
             continue  # already settled by a prior cycle -- nothing changed now
 
         try:
-            _advance_run(run_id, policy, live_state_fetch, path)
+            _advance_run(
+                run_id,
+                policy,
+                live_state_fetch,
+                path,
+                run_executing_step_fn=run_executing_step_fn,
+                run_verifying_step_fn=run_verifying_step_fn,
+                build_task_result_fn=build_task_result_fn,
+                github_api_fn=github_api_fn,
+            )
         except LiveFetchError:
             # @spec CTRL-ORCH-008 -- isolate a live-fetch failure to this one
             # run; its state is untouched, so the next cycle retries the

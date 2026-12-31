@@ -50,12 +50,15 @@ def _fake_head_sha():
         yield
 
 
-def _packet(affected_areas=(), relevant_files=(), relevant_tests=()):
-    return {
+def _packet(affected_areas=(), relevant_files=(), relevant_tests=(), issue_summary=None):
+    data = {
         "affected_areas": list(affected_areas),
         "relevant_files": list(relevant_files),
         "relevant_tests": list(relevant_tests),
     }
+    if issue_summary is not None:
+        data["issue"] = {"summary": issue_summary}
+    return data
 
 
 # @spec CTRL-CTX-001
@@ -136,6 +139,30 @@ def test_model_interpretation_used_always_false():
         text_search_fn=lambda *a, **k: _ok({"matches": []}),
     )
     assert result.model_interpretation_used is False
+
+
+# @spec CTRL-CTX-015
+def test_issue_summary_surfaced_from_rung_one_packet():
+    result = compile_context(
+        "stagehand", "1001", Path("/repo"),
+        quine_retrieve_fn=lambda *a, **k: _ok(_packet(issue_summary="Widget crashes on empty input")),
+        lid_recall_fn=lambda *a, **k: _ok({"nodes": []}),
+        read_file_fn=lambda *a, **k: _ok(),
+        text_search_fn=lambda *a, **k: _ok({"matches": []}),
+    )
+    assert result.issue_summary == "Widget crashes on empty input"
+
+
+# @spec CTRL-CTX-015
+def test_issue_summary_defaults_to_empty_string_when_absent():
+    result = compile_context(
+        "stagehand", "1001", Path("/repo"),
+        quine_retrieve_fn=lambda *a, **k: _ok(_packet()),
+        lid_recall_fn=lambda *a, **k: _ok({"nodes": []}),
+        read_file_fn=lambda *a, **k: _ok(),
+        text_search_fn=lambda *a, **k: _ok({"matches": []}),
+    )
+    assert result.issue_summary == ""
 
 
 # @spec CTRL-CTX-006, CTRL-CTX-009

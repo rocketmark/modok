@@ -43,6 +43,10 @@ class CompiledContext:
     affected_features: tuple[str, ...]
     references: tuple[ContextReference, ...]
     model_interpretation_used: bool = False
+    # M4.2: the issue's own summary text, surfaced here (not re-fetched by
+    # a caller) because rung 1's quine_retrieve call already returns it --
+    # a worker-adapter prompt needs it as the task objective.
+    issue_summary: str = ""
 
 
 class ContextCompilationError(Exception):
@@ -120,6 +124,7 @@ def compile_context(
             f"anchor lookup failed for {project_slug}/{ticket_id}: {anchor_result.error_message}"
         )
     packet = anchor_result.data or {}
+    issue_summary = (packet.get("issue") or {}).get("summary", "")
     affected_areas = packet.get("affected_areas", [])
     affected_features = tuple(
         a["id"].split(":", 1)[1] for a in affected_areas if a.get("type") == "feature"
@@ -209,6 +214,7 @@ def compile_context(
         pinned_commit=pinned_commit,
         affected_features=affected_features,
         references=tuple(references),
+        issue_summary=issue_summary,
         model_interpretation_used=False,
     )
 

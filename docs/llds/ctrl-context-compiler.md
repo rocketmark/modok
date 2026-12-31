@@ -36,6 +36,7 @@ class CompiledContext:
     affected_features: tuple[str, ...]
     references: tuple[ContextReference, ...]
     model_interpretation_used: bool = False   # always False in M3 -- see above
+    issue_summary: str = ""   # M4.2 addition: rung 1's issue.summary text, for the worker-adapter prompt's objective
 
 class ContextCompilationError(Exception):
     """Raised only when the top-level anchor lookup itself fails (e.g. the

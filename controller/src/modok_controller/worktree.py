@@ -110,6 +110,34 @@ def create_worktree(
     return WorktreeHandle(run_id=run_id, path=worktree_path, base_sha=base_sha, branch=branch)
 
 
+def worktree_exists(run_id: str, *, worktrees_root: Path | None = None) -> bool:
+    """M4.4: lets a repair attempt reuse the same worktree instead of
+    creating a new one each time -- create_worktree's own concurrency
+    ceiling (CTRL-WT-004) would otherwise make a second attempt for the
+    same run look like a second concurrent run."""
+    root = worktrees_root if worktrees_root is not None else WORKTREES_ROOT
+    return (root / run_id).exists()
+
+
+def reset_worktree(handle: WorktreeHandle) -> None:
+    """M4.4: discard any changes a previous (failed) repair attempt made
+    and return the worktree to a clean checkout of handle.base_sha --
+    reused across repair attempts rather than recreating the worktree."""
+    _git(handle.path, "reset", "--hard", handle.base_sha)
+    _git(handle.path, "clean", "-fd")
+
+
+def worktree_handle_for(run_id: str, base_sha: str, *, worktrees_root: Path | None = None) -> WorktreeHandle:
+    """Deterministically reconstructs the WorktreeHandle for an
+    already-created worktree -- the path is always worktrees_root/run_id,
+    so nothing beyond run_id needs to be persisted across orchestrator
+    calls to resume working with it."""
+    root = worktrees_root if worktrees_root is not None else WORKTREES_ROOT
+    return WorktreeHandle(
+        run_id=run_id, path=root / run_id, base_sha=base_sha, branch=f"modok-run/{run_id}"
+    )
+
+
 def cleanup_worktree(
     handle: WorktreeHandle,
     repo_path: Path,

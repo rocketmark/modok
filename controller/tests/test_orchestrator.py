@@ -5,20 +5,60 @@ cycle, proven against synthetic fixture data. Written before implementation
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 
+import pytest
+
+from modok_controller import draft_pr as draft_pr_module
 from modok_controller.candidate_events import content_hash as compute_content_hash
+from modok_controller.execution import StepResult
 from modok_controller.policy import ActorType, ProjectPolicy
 from modok_controller.run_ledger import LiveIssueState, get_run
-from modok_controller.orchestrator import run_cycle
+from modok_controller.orchestrator import run_cycle as _real_run_cycle
 
 _ENTRY_CONTENT_HASH = compute_content_hash(
     {"summary": "s", "raw_text": "body", "labels": ["modok:ready"], "status": "open"}
 )
 
+#: This module tests the CYCLE's own resumability/idempotency logic
+#: (CTRL-ORCH-*) -- what EXECUTING/VERIFYING/the draft-PR step actually do
+#: is modok_controller.execution's/draft_pr's own concern, covered by
+#: test_execution.py/test_draft_pr.py. These trivial-success fakes stand
+#: in for them here, reinstating the exact "always succeeds" semantics
+#: these tests were written against before M4.4/M4.5 gave those steps
+#: real work. Flipping PRODUCTION_EXECUTION_ENABLED here is scoped to
+#: this test module only (monkeypatch, auto-restored) and is paired with
+#: a fake GitHubPrApi that never makes a real network call -- this is
+#: "isolated fixtures," not production enablement.
+_ALWAYS_ADVANCE = StepResult(outcome="advance", reason="fake success")
+
+
+class _FakeGitHubPrApi:
+    def list_pull_requests(self, repo, head_branch):
+        return []
+
+    def create_pull_request(self, repo, head_branch, base_branch, title, body, *, draft):
+        return "https://example.invalid/pr/1"
+
+
+@pytest.fixture(autouse=True)
+def _production_gate_open_for_fake_api_only(monkeypatch):
+    monkeypatch.setattr(draft_pr_module, "PRODUCTION_EXECUTION_ENABLED", True)
+
+
+def run_cycle(*args, **kwargs):
+    kwargs.setdefault("run_executing_step_fn", lambda *a, **k: _ALWAYS_ADVANCE)
+    kwargs.setdefault("run_verifying_step_fn", lambda *a, **k: _ALWAYS_ADVANCE)
+    kwargs.setdefault("github_api_fn", lambda: _FakeGitHubPrApi())
+    return _real_run_cycle(*args, **kwargs)
+
 
 def _policy(approved=("alice",)):
     return ProjectPolicy(
-        project_slug="stagehand", repo="rocketmark/stagehand", approved_operators=frozenset(approved)
+        project_slug="stagehand",
+        repo="rocketmark/stagehand",
+        approved_operators=frozenset(approved),
+        local_repo_path=Path("/fake/repo"),
     )
 
 
@@ -227,3 +267,104 @@ def test_live_fetch_failure_then_recovery_resumes_normally(tmp_path):
     )
     assert len(result2.completed) == 1
     assert result2.errored == []
+
+
+# ---------------------------------------------------------------------------
+# M4.4 -- real EXECUTING/VERIFYING wiring (CTRL-EXEC-009, CTRL-EXEC-010)
+# ---------------------------------------------------------------------------
+
+
+# @spec CTRL-EXEC-009
+def test_no_local_repo_path_blocks_at_executing(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1)])
+    policy = ProjectPolicy(
+        project_slug="stagehand", repo="rocketmark/stagehand", approved_operators=frozenset(("alice",))
+    )  # no local_repo_path
+
+    result = run_cycle(
+        "stagehand", policy, path=path, modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(),
+    )
+
+    assert result.completed == []
+    assert len(result.blocked) == 1
+    run_id = result.blocked[0]
+    assert get_run(run_id, path=path)["blocked_reason"] == "no local_repo_path configured for this project"
+
+
+# @spec CTRL-EXEC-010
+def test_executing_retry_outcome_goes_to_retry_wait_then_resumes_next_cycle(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1)])
+    attempts = {"n": 0}
+
+    def flaky_executing_step(*a, **k):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return StepResult(outcome="retry", reason="model response invalid")
+        return _ALWAYS_ADVANCE
+
+    kwargs = dict(
+        path=path,
+        modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(),
+        run_executing_step_fn=flaky_executing_step,
+        run_verifying_step_fn=lambda *a, **k: _ALWAYS_ADVANCE,
+    )
+
+    result1 = run_cycle("stagehand", _policy(), **kwargs)
+    assert result1.completed == []
+    assert result1.blocked == []  # RETRY_WAIT is not terminal, not reported as blocked
+
+    # RETRY_WAIT->EXECUTING happens on its own cycle (a deliberate pause,
+    # not an in-call loop); the retried EXECUTING attempt is the cycle
+    # after that.
+    run_cycle("stagehand", _policy(), **kwargs)
+    result3 = run_cycle("stagehand", _policy(), **kwargs)
+
+    assert len(result3.completed) == 1
+    run_id = result3.completed[0]
+    assert get_run(run_id, path=path)["retry_count"] == 1
+
+
+# @spec CTRL-EXEC-010
+def test_executing_retry_exhausted_fails_run(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1)])
+
+    kwargs = dict(
+        path=path,
+        modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(),
+        run_executing_step_fn=lambda *a, **k: StepResult(outcome="retry", reason="model response invalid"),
+        run_verifying_step_fn=lambda *a, **k: _ALWAYS_ADVANCE,
+    )
+
+    from modok_controller.execution import MAX_REPAIR_ATTEMPTS
+
+    result = None
+    for _ in range((MAX_REPAIR_ATTEMPTS + 2) * 2):
+        result = run_cycle("stagehand", _policy(), **kwargs)
+        if result.completed or result.blocked:
+            break
+
+    run_id_rows = sqlite3.connect(str(path)).execute("SELECT run_id, state FROM runs").fetchall()
+    assert any(state == "FAILED" for _, state in run_id_rows)
+
+
+# @spec CTRL-ORCH-009 (via draft_pr's own gate)
+def test_review_ready_stays_pending_when_production_gate_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(draft_pr_module, "PRODUCTION_EXECUTION_ENABLED", False)  # the real default
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1)])
+
+    result = run_cycle(
+        "stagehand", _policy(), path=path, modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(),
+    )
+
+    assert result.completed == []
+    assert result.blocked == []
+    run_id_rows = sqlite3.connect(str(path)).execute("SELECT run_id, state FROM runs").fetchall()
+    assert any(state == "REVIEW_READY" for _, state in run_id_rows)
