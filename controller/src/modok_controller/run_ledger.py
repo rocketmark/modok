@@ -199,6 +199,49 @@ def _reject(run_id: str, reason: str, *, path: Path | None) -> None:
     transition(run_id, "REJECTED", reason=reason, path=path)
 
 
+# @spec CTRL-EXEC-006
+def block_run(run_id: str, reason: str, *, path: Path | None = None) -> None:
+    """M4.4: a well-characterized blocked result (model said "blocked",
+    or a needs_more_context request could not be satisfied) -- never an
+    unverified change pretending to be something else."""
+    conn = _connect(path)
+    try:
+        conn.execute("UPDATE runs SET blocked_reason = ? WHERE run_id = ?", (reason, run_id))
+        conn.commit()
+    finally:
+        conn.close()
+    transition(run_id, "BLOCKED", reason=reason, path=path)
+
+
+# @spec CTRL-EXEC-006
+def fail_run(run_id: str, reason: str, *, path: Path | None = None) -> None:
+    """M4.4: repair attempts exhausted without a passing patch."""
+    conn = _connect(path)
+    try:
+        conn.execute("UPDATE runs SET blocked_reason = ? WHERE run_id = ?", (reason, run_id))
+        conn.commit()
+    finally:
+        conn.close()
+    transition(run_id, "FAILED", reason=reason, path=path)
+
+
+# @spec CTRL-EXEC-005
+def increment_retry_count(run_id: str, *, path: Path | None = None) -> int:
+    """M4.4: bounds the number of repair attempts a run gets -- read back
+    by _advance_run before trying another EXECUTING attempt."""
+    conn = _connect(path)
+    try:
+        conn.execute(
+            "UPDATE runs SET retry_count = retry_count + 1 WHERE run_id = ?", (run_id,)
+        )
+        conn.commit()
+        return conn.execute(
+            "SELECT retry_count FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+
 def authorize(
     run_id: str, policy: ProjectPolicy, live: LiveIssueState, *, path: Path | None = None
 ) -> None:

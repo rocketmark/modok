@@ -43,3 +43,7 @@ LLD: `docs/llds/ctrl-context-compiler.md`
 ## Scoped follow-up
 
 - [x] **CTRL-CTX-014** [U]: `request_followup_context(compiled, path, repo_path)` shall resolve exactly the one given `path` (via `read_file_fn`, with the same stale/unresolved marking as `compile_context`) and shall not re-run the ladder or return any reference other than the one requested.
+
+## Issue summary (M4.2)
+
+- [x] **CTRL-CTX-015** [U]: `compile_context` shall set `CompiledContext.issue_summary` from rung 1's `issue.summary` field when present, and to `""` when absent -- surfaced for the worker-adapter prompt (M4.2) to use as its task objective, without a separate call re-fetching text `quine_retrieve_fn` already returned.

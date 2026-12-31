@@ -40,6 +40,12 @@ class ProjectPolicy:
     allowed_branch: str = "main"
     cloud_permitted: bool = False
     execution_budget_seconds: int | None = None
+    # M4.4: the local filesystem checkout execute/verify runs against.
+    # Optional and None by default -- a project with no local_repo_path
+    # configured cannot reach EXECUTING's real work at all, which is a
+    # deliberate extra safety rail on top of "production execution stays
+    # disabled pending #45," not a gap to be filled in eagerly.
+    local_repo_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +71,11 @@ class PolicyConfig:
                 allowed_branch=entry.get("allowed_branch", "main"),
                 cloud_permitted=entry.get("cloud_permitted", False),
                 execution_budget_seconds=entry.get("execution_budget_seconds"),
+                local_repo_path=(
+                    Path(entry["local_repo_path"]).expanduser()
+                    if entry.get("local_repo_path")
+                    else None
+                ),
             )
             projects[policy.project_slug] = policy
 
