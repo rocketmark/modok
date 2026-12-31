@@ -1682,3 +1682,88 @@ def test_metrics_json_output(tmp_path):
     payload = json.loads(result.output)
     assert payload["total_nodes"] == 2
     assert payload["orphaned_doc_sections"] == 1
+
+
+# ---------------------------------------------------------------------------
+# LLM-CLI-001..003 — modok llm-complete
+# ---------------------------------------------------------------------------
+
+
+# @spec LLM-CLI-001, LLM-CLI-002
+def test_llm_complete_reads_messages_file_and_prints_json(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+    from modok.llm.models import CompletionUsage, WorkerCompletionResult
+
+    input_file = tmp_path / "input.json"
+    input_file.write_text(json.dumps({"messages": [{"role": "user", "content": "hi"}]}))
+    runner = CliRunner()
+    fake_result = WorkerCompletionResult(
+        content="OK.",
+        backend_name="local-mlx-qwen",
+        model="Qwen3.8-27B-4bit",
+        finish_reason="stop",
+        usage=CompletionUsage(prompt_tokens=5, completion_tokens=2),
+    )
+
+    with patch(
+        "modok.cli.commands.llm_complete.complete", new=AsyncMock(return_value=fake_result)
+    ) as mock_complete:
+        result = runner.invoke(
+            cli,
+            [
+                "llm-complete",
+                "--backend-name",
+                "local-mlx-qwen",
+                "--input-file",
+                str(input_file),
+                "--max-tokens",
+                "500",
+            ],
+        )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["content"] == "OK."
+    assert payload["backend_name"] == "local-mlx-qwen"
+    mock_complete.assert_called_once()
+    assert mock_complete.call_args.kwargs["max_tokens"] == 500
+
+
+# @spec LLM-CLI-003
+def test_llm_complete_missing_messages_exits_nonzero_prints_nothing_to_stdout(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+
+    input_file = tmp_path / "input.json"
+    input_file.write_text(json.dumps({"not_messages": []}))
+    runner = CliRunner()
+
+    result = runner.invoke(
+        cli, ["llm-complete", "--backend-name", "x", "--input-file", str(input_file)]
+    )
+
+    assert result.exit_code != 0
+    assert result.output == "" or not result.output.strip().startswith("{")
+
+
+# @spec LLM-CLI-003
+def test_llm_complete_gateway_error_exits_nonzero_prints_nothing_to_stdout(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+    from modok.llm.errors import LLMUnavailableError
+
+    input_file = tmp_path / "input.json"
+    input_file.write_text(json.dumps({"messages": [{"role": "user", "content": "hi"}]}))
+    runner = CliRunner()
+
+    with patch(
+        "modok.cli.commands.llm_complete.complete",
+        new=AsyncMock(side_effect=LLMUnavailableError("down")),
+    ):
+        result = runner.invoke(
+            cli, ["llm-complete", "--backend-name", "x", "--input-file", str(input_file)]
+        )
+
+    assert result.exit_code != 0
+    assert result.output == "" or not result.output.strip().startswith("{")

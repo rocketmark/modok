@@ -54,6 +54,34 @@ class KnownIssueSummary:
 
 All four are thin wrappers around `_chat_completion(messages, response_format)`, which handles backend selection, retry, and timeout.
 
+## Worker-Adapter Completion (M4.1)
+
+A fifth use, added for M4 and architecturally distinct from the four above: **worker-adapter completion** — the controller plane's only sanctioned path into oMLX (ADR-0001: the controller never imports `modok.llm.gateway` directly; it calls the new `modok llm-complete --json` CLI, per ADR-0011). Unlike the four diagnostic uses, a worker-adapter call doesn't validate its own response against a fixed schema — "patch proposal" is an execution-plane concept, not something the diagnostic-plane gateway should know the shape of.
+
+```python
+async def complete(
+    messages: list[dict],
+    *,
+    backend_name: str,              # must match a [[llm.backends]] `name=` field exactly
+    max_tokens: int | None = None,
+    enable_thinking: bool | None = None,
+    temperature: float | None = None,
+    timeout: float | None = None,
+    max_retries: int | None = None,
+) -> WorkerCompletionResult   # content, backend_name, model, finish_reason, usage, reasoning_content
+```
+
+**Deterministic routing by name, not by list position.** `parse_ticket`/`propose_metadata`/etc. select backends via `backend="local"|"remote"|"auto"` — by *position* in the configured list, or by escalating through it. That's wrong for M4.2's routing requirement ("Qwen for implementation, optionally Gemma for classification") — those are two *specific* models the caller must address deterministically, not "whichever backend is first" or "walk the list until one validates." `_select_backend_by_name(cfg, name)` resolves one `[[llm.backends]]` entry by its own `name` field — additive, zero risk to the existing position-based selection the four diagnostic functions still use unchanged.
+
+**Why `complete()` has its own small HTTP-calling function (`_worker_chat_completion`/`_worker_call_with_retry`) instead of reusing `_chat_completion`/`_call_with_retry` directly.** See the Decisions table below — in short: those two functions' return contract (a bare content string) is pinned by 2395 lines of existing tests across four already-shipped functions; retrofitting usage-capture and extra body fields into them for a need none of those four functions have would be the wrong kind of "reuse." What's genuinely shared and stable — config loading, backend resolution, the error hierarchy, the retry-loop *shape* — is reused as-is; only the final HTTP-call-and-parse step is a parallel, small function.
+
+**Two real, empirically-discovered extensions this milestone required, confirmed live against the actual running oMLX server before being designed around (not assumed from its docs):**
+
+1. **Output must be capped.** None of the four existing functions ever send `max_tokens` — unbounded output was fine for short structured proposals but is not acceptable for a worker call, where a model can run on indefinitely. `complete()` adds `max_tokens` as an explicit, optional body field.
+2. **`Qwen3.8-27B-4bit` is a reasoning model, and reasoning tokens are not free.** A live test call with `max_tokens=10` returned `finish_reason="length"` having spent the entire budget on `reasoning_content` before ever producing an answer — the model never got to respond. oMLX honors a top-level `enable_thinking: false` request field (confirmed against the real, running server, not assumed from any spec) which suppresses this and dramatically reduces both latency and token cost. `complete()` exposes `enable_thinking` explicitly for this reason; M4.2's routing defaults it to `false` for the worker role (see `docs/llds/worker-adapter.md`) — a deliberate, evidence-based default, not a guess.
+
+**`usage` is propagated, not recomputed.** oMLX's OpenAI-compatible response already reports `prompt_tokens`/`completion_tokens`/`time_to_first_token`/`prompt_tokens_per_second`/`generation_tokens_per_second` per call — exactly the per-call performance data M4.6's benchmarking needs. `CompletionUsage` (`src/modok/llm/models.py`) carries these through verbatim; a field a given backend doesn't report stays `None` rather than being estimated.
+
 ## Backend Model
 
 The gateway supports two wire protocols:
@@ -307,6 +335,10 @@ The LLM Gateway writes no nodes — it has no Quine ID concerns. Callers own nod
 
 | Decision | Chosen | Alternatives Considered | Rationale |
 |---|---|---|---|
+| Worker-completion HTTP path (M4.1) | New `_worker_chat_completion`/`_worker_call_with_retry`, parallel to `_chat_completion`/`_call_with_retry` | Extend `_chat_completion`'s return type to `(content, usage)` and thread it through the existing four functions | `_chat_completion` has exactly one caller (`_call_with_retry`), which has exactly one caller (`_dispatch_async`), which has exactly four callers — all with existing tests built around today's bare-string return. Changing that contract to add a feature none of the four need risks all of them for zero benefit; a parallel function sharing config/backend-resolution/error-types is the right-sized reuse. |
+| Backend addressing for worker calls | By configured `name=` field (`_select_backend_by_name`) | Reuse `backend="local"/"remote"/"auto"` | Those select by *list position* or walk-with-escalation — meaningless for "always use this specific model," which is what M4.2's deterministic routing needs |
+| `max_tokens` | Explicit optional param on `complete()` only | Add to `_chat_completion` for all four existing functions too | None of the four diagnostic functions have ever needed an output cap in practice (their outputs are short structured proposals); adding it everywhere is unjustified scope for M4.1 |
+| `enable_thinking` | Explicit optional param, defaulted per-role by the caller (M4.2), not hardcoded in the gateway | Always disable thinking for every worker call; let the model's own default decide | The gateway is a thin mechanism, not a policy-maker — discovered empirically that `Qwen3.8-27B-4bit` needs this set to produce output within any practical `max_tokens` budget (reasoning tokens otherwise consume the whole budget), but whether thinking ever helps patch quality is an open question worth measuring (M4.6), not foreclosing here |
 | Two wire protocols | `ollama` (native `/api/chat`) and `openai` (`/chat/completions`) | Single OpenAI-compatible path for all backends | Ollama's native API supports `think`, `format`, `keep_alive`, `num_ctx`; forcing OpenAI compat on Ollama loses those knobs. Keeping both lets each server speak its own dialect. |
 | Protocol is independent of host location | `protocol = "openai"` works for localhost oMLX or remote Claude | `local` = Ollama, `remote` = OpenAI | "Local vs remote" is a network topology fact, not a wire-format fact. An oMLX server is local but speaks OpenAI; naming the protocol directly removes the ambiguity. |
 | Ordered backends list | `[[llm.backends]]` TOML array | Single primary + single fallback flat keys | A list is the natural generalisation: one, two, or ten backends all fit the same config shape. The old two-slot model was a one-way door. |
@@ -343,6 +375,7 @@ The LLM Gateway writes no nodes — it has no Quine ID concerns. Callers own nod
 11. ✅ Per-call-type timeouts — 15s for interactive paths, 30s for background `parse_ticket`.
 12. ✅ Per-call-type model selection — the backends list naturally supports different models per position; callers can supply a custom list if needed.
 13. ✅ Legacy flat-key compat — `local_endpoint`/`local_model`/`remote_endpoint`/`remote_model`/`remote_api_key` synthesized into a two-entry backends list at load time; no migration required.
+14. ✅ Worker-adapter completion (M4.1) — `complete()`, backend addressing by `name=`, `max_tokens`/`enable_thinking` as explicit params, usage propagated verbatim from the backend's own reported fields. See § Worker-Adapter Completion above.
 
 ### Deferred
 1. **Streaming responses** — currently uses non-streaming completions. Streaming would improve perceived latency for long similarity proposals but adds response assembly complexity. Deferred until a concrete UX need arises.

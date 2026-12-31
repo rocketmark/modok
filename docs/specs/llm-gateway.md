@@ -144,3 +144,22 @@ See `docs/testing-standard.md` for full definitions.
 
 - [x] **LLM-PROMPT-001** [U]: All prompt templates shall be defined as module-level string constants in `modok.llm.prompts`; no prompt text shall be constructed at runtime outside of field interpolation.
 - [x] **LLM-PROMPT-002** [U]: Each of the four call types (`parse_ticket`, `propose_metadata`, `propose_similarity`, `summarise_packet`) shall use a distinct system prompt template.
+
+---
+
+## Worker-Adapter Completion (M4.1)
+
+- [x] **LLM-WORKER-001** [U]: `complete(messages, backend_name=...)` shall resolve the backend whose configured `[[llm.backends]]` entry has `name == backend_name`, and shall raise `LLMConfigError` without making any network call when no such entry is configured.
+- [x] **LLM-WORKER-002** [U]: `complete` shall include `max_tokens` in the request body only when given a non-`None` value; when `None`, the request shall omit the field entirely (preserving provider-default behavior).
+- [x] **LLM-WORKER-003** [U]: `complete` shall include `enable_thinking` in the request body only when given a non-`None` value.
+- [x] **LLM-WORKER-004** [U]: `complete` shall retry on timeout or a 5xx response up to `max_retries` times with a 1-second fixed delay, and shall raise `LLMGatewayError` immediately without retrying on a 4xx response — the same retry discipline as `LLM-RETRY-001`/`LLM-RETRY-002`, applied independently via `_worker_call_with_retry`.
+- [x] **LLM-WORKER-005** [U]: `complete` shall perform no JSON parsing or schema validation of the response content; `WorkerCompletionResult.content` shall contain the model's message content verbatim.
+- [x] **LLM-WORKER-006** [U]: `WorkerCompletionResult.usage` fields shall be populated directly from the backend response's `usage` object (and `usage.completion_tokens_details.reasoning_tokens` for `reasoning_tokens`); a field absent from the response shall be `None` in the result, never estimated or computed.
+- [x] **LLM-WORKER-007** [U]: `WorkerCompletionResult.reasoning_content` shall be populated from the response message's `reasoning_content` field when present, and shall be `None` when absent — distinct from `content`, never concatenated into it.
+- [x] **LLM-WORKER-008** [U]: `complete` shall default `timeout` to `cfg["timeout_complete"]` (falling back to `timeout_seconds`) and `max_retries` to `cfg["max_retries"]` when not explicitly given, matching the existing per-call-type timeout convention (`LLM-RETRY-004`).
+
+## `modok llm-complete` CLI
+
+- [x] **LLM-CLI-001** [U]: `modok llm-complete --backend-name {name} --input-file {path}` shall read `{"messages": [...]}` from the given file and call `complete(messages, backend_name=name, ...)`, passing through `--max-tokens`/`--enable-thinking`/`--disable-thinking`/`--temperature`/`--timeout`/`--max-retries` when given.
+- [x] **LLM-CLI-002** [U]: On success, `modok llm-complete` shall print exactly one JSON object to stdout — `dataclasses.asdict(WorkerCompletionResult)` plus the standard `schema_version` envelope field — and exit `0`. It shall never require a `--json` flag; output is unconditionally JSON, the same convention as `modok retrieve` (`docs/llds/cli-json-contract.md`), since this command has no human-readable use.
+- [x] **LLM-CLI-003** [U]: On any failure (unreadable/malformed `--input-file`, missing/empty `messages`, or any `LLMGatewayError` from `complete`), `modok llm-complete` shall print nothing to stdout, print a message to stderr, and exit non-zero.

@@ -2393,3 +2393,206 @@ def test_resolve_backends_legacy_single_local_no_remote():
     result = _resolve_backends(legacy)
     assert len(result) == 1
     assert result[0]["native_ollama"] is True
+
+
+# ---------------------------------------------------------------------------
+# LLM-WORKER-001..008 — worker-adapter completion (M4.1)
+# ---------------------------------------------------------------------------
+
+
+def make_worker_backends_config(backends: list[dict], **overrides) -> dict:
+    cfg = make_backends_config(backends)
+    cfg.update(overrides)
+    return cfg
+
+
+# @spec LLM-WORKER-001
+def test_select_backend_by_name_resolves_matching_entry():
+    from modok.llm.gateway import _select_backend_by_name
+
+    cfg = make_worker_backends_config(
+        [
+            {"name": "local-mlx", "protocol": "openai", "endpoint": "http://127.0.0.1:8000/v1", "model": "gemma"},
+            {"name": "local-mlx-qwen", "protocol": "openai", "endpoint": "http://127.0.0.1:8000/v1", "model": "Qwen3.8-27B-4bit"},
+        ]
+    )
+    backend = _select_backend_by_name(cfg, "local-mlx-qwen")
+    assert backend["model"] == "Qwen3.8-27B-4bit"
+
+
+# @spec LLM-WORKER-001
+def test_select_backend_by_name_raises_config_error_when_not_found():
+    from modok.llm.gateway import _select_backend_by_name
+
+    cfg = make_worker_backends_config([_openai_backend("http://x", "m")])
+    with pytest.raises(LLMConfigError):
+        _select_backend_by_name(cfg, "no-such-backend")
+
+
+# @spec LLM-WORKER-001
+@pytest.mark.asyncio
+async def test_complete_raises_config_error_for_unknown_backend_name_without_network_call():
+    from modok.llm.gateway import complete
+
+    with patch("modok.llm.gateway._load_config", return_value=make_worker_backends_config([_openai_backend("http://x", "m")])):
+        with patch("modok.llm.gateway._worker_chat_completion", new_callable=AsyncMock) as mock_call:
+            with pytest.raises(LLMConfigError):
+                await complete([{"role": "user", "content": "hi"}], backend_name="missing")
+    mock_call.assert_not_called()
+
+
+# @spec LLM-WORKER-002, LLM-WORKER-003
+@pytest.mark.asyncio
+async def test_complete_omits_max_tokens_and_enable_thinking_when_not_given():
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config([{"name": "w", "protocol": "openai", "endpoint": "http://x", "model": "m", "api_key": ""}])
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._worker_chat_completion", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = ("ok", {}, "stop", None)
+            await complete([{"role": "user", "content": "hi"}], backend_name="w")
+
+    call_kwargs = mock_call.call_args.kwargs
+    assert call_kwargs["max_tokens"] is None
+    assert call_kwargs["enable_thinking"] is None
+
+
+# @spec LLM-WORKER-002, LLM-WORKER-003
+@pytest.mark.asyncio
+async def test_complete_passes_max_tokens_and_enable_thinking_through():
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config([{"name": "w", "protocol": "openai", "endpoint": "http://x", "model": "m", "api_key": ""}])
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._worker_chat_completion", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = ("ok", {}, "stop", None)
+            await complete(
+                [{"role": "user", "content": "hi"}],
+                backend_name="w",
+                max_tokens=500,
+                enable_thinking=False,
+            )
+
+    call_kwargs = mock_call.call_args.kwargs
+    assert call_kwargs["max_tokens"] == 500
+    assert call_kwargs["enable_thinking"] is False
+
+
+# @spec LLM-WORKER-004
+@pytest.mark.asyncio
+async def test_complete_retries_on_timeout_then_succeeds():
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config([{"name": "w", "protocol": "openai", "endpoint": "http://x", "model": "m", "api_key": ""}])
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._worker_chat_completion", new_callable=AsyncMock) as mock_call:
+            mock_call.side_effect = [asyncio.TimeoutError("slow"), ("ok", {}, "stop", None)]
+            with patch("modok.llm.gateway.asyncio.sleep", new_callable=AsyncMock):
+                result = await complete([{"role": "user", "content": "hi"}], backend_name="w", max_retries=2)
+
+    assert result.content == "ok"
+    assert mock_call.call_count == 2
+
+
+# @spec LLM-WORKER-004
+@pytest.mark.asyncio
+async def test_complete_does_not_retry_on_4xx():
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config([{"name": "w", "protocol": "openai", "endpoint": "http://x", "model": "m", "api_key": ""}])
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._worker_chat_completion", new_callable=AsyncMock) as mock_call:
+            mock_call.side_effect = LLMGatewayError("bad request")
+            with pytest.raises(LLMGatewayError):
+                await complete([{"role": "user", "content": "hi"}], backend_name="w", max_retries=2)
+    assert mock_call.call_count == 1
+
+
+# @spec LLM-WORKER-005
+@pytest.mark.asyncio
+async def test_complete_does_not_parse_or_validate_content():
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config([{"name": "w", "protocol": "openai", "endpoint": "http://x", "model": "m", "api_key": ""}])
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._worker_chat_completion", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = ("not valid json at all {{{", {}, "stop", None)
+            result = await complete([{"role": "user", "content": "hi"}], backend_name="w")
+
+    assert result.content == "not valid json at all {{{"
+
+
+# @spec LLM-WORKER-006
+@pytest.mark.asyncio
+async def test_complete_populates_usage_fields_verbatim():
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config([{"name": "w", "protocol": "openai", "endpoint": "http://x", "model": "m", "api_key": ""}])
+    usage_raw = {
+        "prompt_tokens": 55,
+        "completion_tokens": 10,
+        "total_tokens": 65,
+        "completion_tokens_details": {"reasoning_tokens": 8},
+        "time_to_first_token": 1.8,
+        "total_time": 2.5,
+        "prompt_tokens_per_second": 30.5,
+        "generation_tokens_per_second": 6.0,
+    }
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._worker_chat_completion", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = ("hi", usage_raw, "stop", None)
+            result = await complete([{"role": "user", "content": "hi"}], backend_name="w")
+
+    assert result.usage.prompt_tokens == 55
+    assert result.usage.reasoning_tokens == 8
+    assert result.usage.generation_tokens_per_second == 6.0
+
+
+# @spec LLM-WORKER-006
+@pytest.mark.asyncio
+async def test_complete_usage_fields_none_when_backend_omits_them():
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config([{"name": "w", "protocol": "openai", "endpoint": "http://x", "model": "m", "api_key": ""}])
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._worker_chat_completion", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = ("hi", {}, "stop", None)
+            result = await complete([{"role": "user", "content": "hi"}], backend_name="w")
+
+    assert result.usage.prompt_tokens is None
+    assert result.usage.reasoning_tokens is None
+
+
+# @spec LLM-WORKER-007
+@pytest.mark.asyncio
+async def test_complete_reasoning_content_kept_separate_from_content():
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config([{"name": "w", "protocol": "openai", "endpoint": "http://x", "model": "m", "api_key": ""}])
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._worker_chat_completion", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = ("final answer", {}, "stop", "the reasoning trace")
+            result = await complete([{"role": "user", "content": "hi"}], backend_name="w")
+
+    assert result.content == "final answer"
+    assert result.reasoning_content == "the reasoning trace"
+
+
+# @spec LLM-WORKER-008
+@pytest.mark.asyncio
+async def test_complete_defaults_timeout_and_retries_from_config():
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config(
+        [{"name": "w", "protocol": "openai", "endpoint": "http://x", "model": "m", "api_key": ""}],
+        timeout_complete=42,
+        max_retries=3,
+    )
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = ("ok", {}, "stop", None)
+            await complete([{"role": "user", "content": "hi"}], backend_name="w")
+
+    call_kwargs = mock_call.call_args.kwargs
+    assert call_kwargs["timeout"] == 42
+    assert call_kwargs["max_retries"] == 3

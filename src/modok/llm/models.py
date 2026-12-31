@@ -36,3 +36,37 @@ class KnownIssueSummary:
     known_issue_id: str
     summary: str
     error_signatures: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CompletionUsage:
+    """Verbatim-as-available usage/perf fields from the backend's response
+    (M4.1/M4.6) -- oMLX's OpenAI-compatible endpoint reports these directly;
+    fields a given backend doesn't report stay None rather than being
+    guessed or computed."""
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    time_to_first_token: float | None = None
+    total_time: float | None = None
+    prompt_tokens_per_second: float | None = None
+    generation_tokens_per_second: float | None = None
+
+
+@dataclass
+class WorkerCompletionResult:
+    """Result of a worker-adapter completion call (M4.1) -- distinct from
+    the diagnostic-plane proposal types above: this is a raw completion
+    plus enough provenance/perf data for a caller (the controller, via
+    `modok llm-complete --json`) to validate and benchmark it. Unlike
+    MetadataProposal etc., this function does no schema validation itself
+    -- that's the controller's job per ADR-0001's plane separation; a
+    "patch proposal" is an execution-plane concept the diagnostic-plane
+    gateway has no business knowing the shape of."""
+    content: str
+    backend_name: str
+    model: str
+    finish_reason: str | None
+    usage: CompletionUsage
+    reasoning_content: str | None = None

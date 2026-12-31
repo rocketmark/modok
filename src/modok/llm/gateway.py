@@ -14,10 +14,12 @@ from modok.llm.errors import (
     LLMUnavailableError,
 )
 from modok.llm.models import (
+    CompletionUsage,
     KnownIssueSummary,
     MetadataProposal,
     SimilarityProposal,
     TicketParseResult,
+    WorkerCompletionResult,
 )
 from modok.llm import prompts
 from modok.quine.models import CustomerIssue
@@ -67,6 +69,8 @@ def _resolve_backends(cfg: dict) -> list[dict]:
             protocol = b.get("protocol", "ollama")
             api_key = b.get("api_key", "") or _resolve_api_key(b, "api_key")
             result.append({
+                "name": b.get("name", ""),
+                "role": b.get("role", ""),
                 "endpoint": b.get("endpoint", "http://localhost:11434"),
                 "model": b.get("model", "llama3.2"),
                 "api_key": api_key,
@@ -76,6 +80,8 @@ def _resolve_backends(cfg: dict) -> list[dict]:
 
     # Legacy flat keys → synthesize list
     result = [{
+        "name": "",
+        "role": "",
         "endpoint": cfg.get("local_endpoint", "http://localhost:11434"),
         "model": cfg.get("local_model", "llama3.2"),
         "api_key": "",
@@ -90,12 +96,26 @@ def _resolve_backends(cfg: dict) -> list[dict]:
                 "No API key found — set remote_api_key in config or MODOK_LLM_API_KEY env var"
             )
         result.append({
+            "name": "",
+            "role": "",
             "endpoint": remote_ep,
             "model": remote_mod,
             "api_key": api_key,
             "native_ollama": False,
         })
     return result
+
+
+def _select_backend_by_name(cfg: dict, name: str) -> dict:
+    """M4.1: resolve one configured [[llm.backends]] entry by its `name` field
+    -- the mechanism deterministic worker routing (M4.2) uses to address a
+    specific model (e.g. the Qwen worker backend) rather than walking the
+    local/remote/auto backend-list logic _dispatch_async uses for diagnostic
+    calls. Raises LLMConfigError if no backend with this name is configured."""
+    for b in _resolve_backends(cfg):
+        if b["name"] == name:
+            return b
+    raise LLMConfigError(f"No [[llm.backends]] entry configured with name={name!r}")
 
 
 def _check_remote_config(cfg: dict) -> tuple[str, str, str]:
@@ -387,6 +407,180 @@ async def _dispatch_async(
             last_exc = exc
 
     raise last_exc
+
+
+# ---------------------------------------------------------------------------
+# Worker-adapter completion (M4.1) -- a separate, additive call path.
+#
+# _chat_completion/_call_with_retry/_dispatch_async above are reused as-is
+# (zero changes) by parse_ticket/propose_metadata/propose_similarity/
+# summarise_packet, and 2395 lines of existing tests pin their exact return
+# contract (a bare content string). Retrofitting usage-capture/extra body
+# fields into that shared path would mean changing what those four
+# functions' internals return, for a benefit none of them need. Instead,
+# complete() gets its own small HTTP-calling function below, sharing what's
+# actually stable and shared: config loading, backend resolution, the error
+# hierarchy, and the same retry-loop shape -- see
+# docs/llds/llm-gateway.md Decisions & Alternatives for the full rationale.
+# ---------------------------------------------------------------------------
+
+
+async def _worker_chat_completion(
+    messages: list[dict],
+    endpoint: str,
+    model: str,
+    timeout: float,
+    api_key: str = "",
+    max_tokens: int | None = None,
+    enable_thinking: bool | None = None,
+    temperature: float | None = None,
+) -> tuple[str, dict, str | None, str | None]:
+    """Returns (content, usage_dict, finish_reason, reasoning_content).
+
+    Unlike _chat_completion, always requests response_format={"type":
+    "json_object"} is NOT assumed here -- the worker-adapter caller decides
+    per CTRL-WORKER-* whether structured JSON is required; this function
+    just passes through whatever response_format it's given (or none)."""
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    body: dict = {"model": model, "messages": messages, "stream": False}
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    if enable_thinking is not None:
+        body["enable_thinking"] = enable_thinking
+    if temperature is not None:
+        body["temperature"] = temperature
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        try:
+            # Same tolerate-truncated-chunked-terminator workaround as
+            # _chat_completion (observed in oMLX for large prompts).
+            async with client.stream(
+                "POST", f"{endpoint.rstrip('/')}/chat/completions", headers=headers, json=body
+            ) as resp:
+                chunks: list[bytes] = []
+                try:
+                    async for chunk in resp.aiter_bytes():
+                        chunks.append(chunk)
+                except httpx.RemoteProtocolError:
+                    pass
+                raw = b"".join(chunks)
+        except httpx.TimeoutException as exc:
+            raise asyncio.TimeoutError(str(exc)) from exc
+
+    class _Resp:
+        def __init__(self, status_code: int, content: bytes) -> None:
+            self.status_code = status_code
+            self.text = content.decode("utf-8", errors="replace")
+        def json(self) -> dict:
+            return json.loads(self.text)
+
+    resp_obj = _Resp(resp.status_code, raw)
+    _check_response_status(resp_obj)  # type: ignore[arg-type]
+    data = resp_obj.json()
+    choice = data["choices"][0]
+    message = choice["message"]
+    return (
+        message.get("content") or "",
+        data.get("usage", {}),
+        choice.get("finish_reason"),
+        message.get("reasoning_content"),
+    )
+
+
+async def _worker_call_with_retry(
+    messages: list[dict],
+    endpoint: str,
+    model: str,
+    timeout: float,
+    api_key: str,
+    max_retries: int,
+    max_tokens: int | None = None,
+    enable_thinking: bool | None = None,
+    temperature: float | None = None,
+) -> tuple[str, dict, str | None, str | None]:
+    """Same retry shape as _call_with_retry: retry network/5xx failures up
+    to max_retries with a flat 1s delay; never retry a 4xx."""
+    last_exc: Exception = LLMUnavailableError("no attempts made")
+    for attempt in range(max_retries + 1):
+        try:
+            return await _worker_chat_completion(
+                messages=messages,
+                endpoint=endpoint,
+                model=model,
+                timeout=timeout,
+                api_key=api_key,
+                max_tokens=max_tokens,
+                enable_thinking=enable_thinking,
+                temperature=temperature,
+            )
+        except (asyncio.TimeoutError, LLMUnavailableError) as exc:
+            last_exc = exc
+            if attempt < max_retries:
+                await asyncio.sleep(1)
+        except LLMGatewayError:
+            raise
+    raise LLMUnavailableError(f"All {max_retries + 1} attempts failed") from last_exc
+
+
+async def complete(
+    messages: list[dict],
+    *,
+    backend_name: str,
+    max_tokens: int | None = None,
+    enable_thinking: bool | None = None,
+    temperature: float | None = None,
+    timeout: float | None = None,
+    max_retries: int | None = None,
+) -> WorkerCompletionResult:
+    """Worker-adapter completion (M4.1). `backend_name` must match a
+    configured [[llm.backends]] entry's `name` field exactly (deterministic
+    routing, M4.2 -- never "local"/"remote"/"auto", which select by list
+    position for the diagnostic-plane call path above, not by name).
+
+    Does no schema validation and no JSON parsing of the response content
+    -- returns it verbatim in WorkerCompletionResult.content. The caller
+    (modok llm-complete's CLI wrapper, and ultimately the controller) owns
+    validating that content against whatever structured shape it asked
+    for; this function's job is only to make the call, bound it, and
+    report what actually happened, including on failure."""
+    cfg = _load_config()
+    backend = _select_backend_by_name(cfg, backend_name)
+    resolved_timeout = timeout if timeout is not None else _get_timeout(cfg, "timeout_complete")
+    resolved_retries = max_retries if max_retries is not None else int(cfg.get("max_retries", 2))
+
+    content, usage_raw, finish_reason, reasoning_content = await _worker_call_with_retry(
+        messages=messages,
+        endpoint=backend["endpoint"],
+        model=backend["model"],
+        timeout=resolved_timeout,
+        api_key=backend["api_key"],
+        max_retries=resolved_retries,
+        max_tokens=max_tokens,
+        enable_thinking=enable_thinking,
+        temperature=temperature,
+    )
+
+    usage = CompletionUsage(
+        prompt_tokens=usage_raw.get("prompt_tokens"),
+        completion_tokens=usage_raw.get("completion_tokens"),
+        total_tokens=usage_raw.get("total_tokens"),
+        reasoning_tokens=(usage_raw.get("completion_tokens_details") or {}).get("reasoning_tokens"),
+        time_to_first_token=usage_raw.get("time_to_first_token"),
+        total_time=usage_raw.get("total_time"),
+        prompt_tokens_per_second=usage_raw.get("prompt_tokens_per_second"),
+        generation_tokens_per_second=usage_raw.get("generation_tokens_per_second"),
+    )
+    return WorkerCompletionResult(
+        content=content,
+        backend_name=backend_name,
+        model=backend["model"],
+        finish_reason=finish_reason,
+        usage=usage,
+        reasoning_content=reasoning_content,
+    )
 
 
 # ---------------------------------------------------------------------------
