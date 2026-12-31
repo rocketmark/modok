@@ -9,6 +9,7 @@ requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.13.4",
     "click>=8.0",
+    "httpx>=0.28.1",
 ]
 
 [project.scripts]
