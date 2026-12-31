@@ -54,6 +54,22 @@ class CompletionUsage:
     generation_tokens_per_second: float | None = None
 
 
+@dataclass(frozen=True)
+class CorrelationIds:
+    """M4D: pointers only (ADR-0007's pointer-first rule extended to the
+    LiteLLM accounting plane) -- forwarded as request metadata so a spend
+    row can be traced back to the controller's own run ledger. ticket_id is
+    the GitHub issue; this codebase has no separate issue/task split yet.
+    request_id is minted fresh per complete() call, the finest-grained
+    handle available."""
+
+    project_slug: str
+    ticket_id: str
+    run_id: str
+    retry_count: int
+    request_id: str
+
+
 @dataclass
 class WorkerCompletionResult:
     """Result of a worker-adapter completion call (M4.1) -- distinct from

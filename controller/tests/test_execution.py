@@ -17,12 +17,13 @@ from modok_controller.worker_adapter import WorkerInvocation
 from modok_controller.worktree import WorktreeHandle
 
 
-def _run(run_id="run-1", project_slug="stagehand", ticket_id="1001", pinned="abc123"):
+def _run(run_id="run-1", project_slug="stagehand", ticket_id="1001", pinned="abc123", retry_count=0):
     return {
         "run_id": run_id,
         "project_slug": project_slug,
         "ticket_id": ticket_id,
         "pinned_content_hash": pinned,
+        "retry_count": retry_count,
     }
 
 
@@ -85,7 +86,7 @@ def test_run_executing_step_applies_valid_complete_patch():
         _run(),
         Path("/repo"),
         compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
-        invoke_worker_fn=lambda packet: _worker_invocation(
+        invoke_worker_fn=lambda packet, **_kw: _worker_invocation(
             _model_response(packet.pinned_commit, diff=VALID_DIFF, explanation="done")
         ),
         apply_patch_fn=fake_apply,
@@ -107,7 +108,7 @@ def test_run_executing_step_retries_on_invalid_model_response():
         _run(),
         Path("/repo"),
         compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
-        invoke_worker_fn=lambda packet: _worker_invocation("not json at all"),
+        invoke_worker_fn=lambda packet, **_kw: _worker_invocation("not json at all"),
         worktree_exists_fn=lambda run_id: False,
         create_worktree_fn=lambda *a, **k: _handle(),
         save_work_packet_fn=lambda *a, **k: None,
@@ -125,7 +126,7 @@ def test_run_executing_step_blocks_when_model_reports_blocked():
         _run(),
         Path("/repo"),
         compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
-        invoke_worker_fn=lambda packet: _worker_invocation(
+        invoke_worker_fn=lambda packet, **_kw: _worker_invocation(
             _model_response(packet.pinned_commit, completion_status="blocked", explanation="ambiguous task")
         ),
         worktree_exists_fn=lambda run_id: False,
@@ -145,7 +146,7 @@ def test_run_executing_step_blocks_on_needs_more_context():
         _run(),
         Path("/repo"),
         compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
-        invoke_worker_fn=lambda packet: _worker_invocation(
+        invoke_worker_fn=lambda packet, **_kw: _worker_invocation(
             _model_response(
                 packet.pinned_commit,
                 completion_status="needs_more_context",
@@ -170,7 +171,7 @@ def test_run_executing_step_retries_when_apply_fails():
         _run(),
         Path("/repo"),
         compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
-        invoke_worker_fn=lambda packet: _worker_invocation(
+        invoke_worker_fn=lambda packet, **_kw: _worker_invocation(
             _model_response(packet.pinned_commit, diff=VALID_DIFF, explanation="done")
         ),
         apply_patch_fn=lambda *a, **k: CapabilityResult(
@@ -194,7 +195,7 @@ def test_run_executing_step_reuses_and_resets_existing_worktree():
         _run(),
         Path("/repo"),
         compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
-        invoke_worker_fn=lambda packet: _worker_invocation(
+        invoke_worker_fn=lambda packet, **_kw: _worker_invocation(
             _model_response(packet.pinned_commit, completion_status="blocked", explanation="x")
         ),
         worktree_exists_fn=lambda run_id: True,
@@ -238,7 +239,7 @@ def test_run_executing_step_retries_when_worker_call_itself_raises():
     uncaught exception propagating through _advance_run/run_cycle."""
     ref = ContextReference(kind="code", path="widget.py", status="resolved", excerpt="x")
 
-    def raising_invoke_worker(packet):
+    def raising_invoke_worker(packet, **_kw):
         raise FileNotFoundError("[Errno 2] No such file or directory: 'modok'")
 
     result = run_executing_step(
@@ -253,3 +254,28 @@ def test_run_executing_step_retries_when_worker_call_itself_raises():
 
     assert result.outcome == "retry"
     assert "worker call failed" in result.reason
+
+
+# @spec LLM-LITELLM-005 (M4D)
+def test_run_executing_step_forwards_run_retry_count_to_invoke_worker():
+    ref = ContextReference(kind="code", path="widget.py", status="resolved", excerpt="x")
+    captured = {}
+
+    def capturing_invoke_worker(packet, **kwargs):
+        captured["retry_count"] = kwargs.get("retry_count")
+        return _worker_invocation(_model_response(packet.pinned_commit, diff=VALID_DIFF, explanation="done"))
+
+    run_executing_step(
+        _run(retry_count=2),
+        Path("/repo"),
+        compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
+        invoke_worker_fn=capturing_invoke_worker,
+        apply_patch_fn=lambda path, diff, allowed_paths: CapabilityResult(
+            capability_name="apply_patch", status="ok", data={"changed_paths": ["widget.py"]}
+        ),
+        worktree_exists_fn=lambda run_id: False,
+        create_worktree_fn=lambda *a, **k: _handle(),
+        save_work_packet_fn=lambda *a, **k: None,
+    )
+
+    assert captured["retry_count"] == 2

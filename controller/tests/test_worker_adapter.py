@@ -182,3 +182,39 @@ def test_invoke_worker_defaults_to_temperature_zero():
 
     args = captured["args"]
     assert args[args.index("--temperature") + 1] == "0.0"
+
+
+# @spec LLM-LITELLM-005 (M4D)
+def test_invoke_worker_passes_correlation_identifiers_from_packet_and_retry_count():
+    captured = {}
+
+    def fake_modok_call(args, **kwargs):
+        captured["args"] = args
+        return {"content": "x", "model": "m", "backend_name": "b", "finish_reason": "stop", "usage": {}}
+
+    invoke_worker(
+        _packet(project_slug="stagehand", ticket_id="1001", run_id="run-7"),
+        retry_count=3,
+        modok_call=fake_modok_call,
+        write_input_file=lambda messages: "/tmp/fake-input.json",
+    )
+
+    args = captured["args"]
+    assert args[args.index("--project-slug") + 1] == "stagehand"
+    assert args[args.index("--ticket-id") + 1] == "1001"
+    assert args[args.index("--run-id") + 1] == "run-7"
+    assert args[args.index("--retry-count") + 1] == "3"
+
+
+# @spec LLM-LITELLM-005 (M4D)
+def test_invoke_worker_retry_count_defaults_to_zero():
+    captured = {}
+
+    def fake_modok_call(args, **kwargs):
+        captured["args"] = args
+        return {"content": "x", "model": "m", "backend_name": "b", "finish_reason": "stop", "usage": {}}
+
+    invoke_worker(_packet(), modok_call=fake_modok_call, write_input_file=lambda messages: "/tmp/fake-input.json")
+
+    args = captured["args"]
+    assert args[args.index("--retry-count") + 1] == "0"

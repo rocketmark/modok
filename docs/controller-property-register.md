@@ -237,6 +237,21 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Disposition:** Approved. **Evidence summary:** example-tested (`test_output_truncated_and_redacted`) against a real sandboxed subprocess, not a mocked result object; the pointer-first persistence claim specifically is now also example-tested against a real SQLite write path (`test_save_raises_and_writes_nothing_when_over_byte_ceiling`, `controller/tests/test_work_packet.py`), not assumed from absence.
 - **Residual gaps:** Gap: `save_work_packet`'s bound is enforced on the serialized `WorkPacket` (objective, acceptance criteria, references, etc.), not on a raw `CapabilityResult` directly — no mechanism persists a bare `CapabilityResult` yet, so that narrower claim stays untested until something does. Type: design missing. Disposition: resolve through LID/design if a later milestone persists `CapabilityResult`s directly rather than only as packet references. Owner/revisit trigger: when that mechanism is first built.
 
+## M4D properties (added during M4D — Managed Deployment and Inference Infrastructure)
+
+### CTRL-PROP-018: Gateway/accounting failure never silently permits an unmetered or unauthorized cloud call
+
+- **Behavioral segment:** LLM Gateway (diagnostic plane), LiteLLM backend integration
+- **Claim:** If LiteLLM's own accounting/budget check cannot be positively confirmed (not merely "the proxy answers `/health`"), no call proceeds through that backend. Independently of LiteLLM's self-reported state, MODOK's own conservative admission ceiling must also permit a cloud-capable route before it is attempted — LiteLLM's accounting is corroborating evidence, never the sole authority.
+- **Quantifiers:** For every `complete()` call routed through an `accounting="litellm"` backend, for every combination of LiteLLM reachable/unreachable and budget-confirmable/unconfirmable.
+- **Property class:** Safety / fail-closed invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0012-litellm-optional-gateway-and-postgres-accounting.md`.
+- **Consequence if false:** Unmetered or unauthorized cloud spend proceeds because a health check alone was mistaken for proof of working budget enforcement — exactly the gap this property exists to close, found during M4D's own design review rather than assumed safe.
+- **Downstream dependencies:** none.
+- **Priority:** High.
+- **Disposition:** Candidate. Evidence design required at the LLM Gateway LLD's M4D section, before code.
+- **Evidence design:** Required before M4D's gateway code. Must include: a mocked-unreachable spend-check with a mocked-healthy `/health` response still raises `LLMBudgetUnavailableError` and makes no call; a cloud-capable route is refused when MODOK's own local ceiling is exhausted even if LiteLLM reports budget available.
+
 ## Residual note
 
 These ten properties from M0/M1, plus seven from M2, are the ones each review round specifically asked to be identified. They are not claimed to be exhaustive — a fuller property-discovery pass belongs with each owning LLD as further milestones add code, per standard MAPS/LID integration (MAPS runs "after a LID map or equivalent understanding exists"). The M1 properties were registered ahead of their code and required evidence design at each owning LLD; the M2 properties were registered alongside already-built, already-tested code, several (CTRL-PROP-013 specifically) verified empirically against this machine before implementation even began, precisely because the claim could not safely be assumed true from documentation or precedent alone. Evidence design for every property remains ordinary tests-first LID sequencing, not something deferred to M6 (which concerns only whether a formal LAPS proof is later built for any of these, a separate and higher bar).

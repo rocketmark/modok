@@ -1,0 +1,44 @@
+name: Ops Platform Lint+Test
+
+on:
+  push:
+    paths:
+      - "ops/modok-platform/**"
+      - "tests/test_modok_platform_deployment.py"
+      - ".github/workflows/ops-platform-test.yml"
+  pull_request:
+    paths:
+      - "ops/modok-platform/**"
+      - "tests/test_modok_platform_deployment.py"
+      - ".github/workflows/ops-platform-test.yml"
+
+jobs:
+  lint-and-test:
+    # macos-latest: these scripts target macOS (launchd, Homebrew, pipx);
+    # no build step exists or is needed -- the Mac mini runs them directly
+    # from its own git checkout (same "git pull, run in place" pattern
+    # docs/setup.md already uses for Quine/MODOK upgrades). This job is a
+    # quality gate, not an artifact build.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e ".[dev]"
+      - name: ensure a modern bash is present
+        # macos-latest runners have Homebrew but don't pre-install the
+        # bash formula -- without this, modok-platform's own bash>=4
+        # guard (real finding: macOS's bundled /bin/bash is 3.2) has
+        # nothing to re-exec into here, same as on a fresh Mac mini that
+        # hasn't run this prerequisite yet.
+        run: brew list bash >/dev/null 2>&1 || brew install bash
+      - name: shellcheck
+        run: |
+          brew list shellcheck >/dev/null 2>&1 || brew install shellcheck
+          # -x: follow `source` paths that are dynamic ($SCRIPT_DIR/...) so
+          # shellcheck can resolve them against the lib/*.sh files also
+          # passed below, instead of just reporting SC1091 and stopping.
+          shellcheck -x ops/modok-platform/modok-platform ops/modok-platform/lib/*.sh ops/modok-platform/verify_no_message_logging.sh
+      - name: pytest (fake external tools, no real services required)
+        run: python -m pytest tests/test_modok_platform_deployment.py -q

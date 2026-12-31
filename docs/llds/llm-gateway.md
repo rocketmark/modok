@@ -82,6 +82,45 @@ async def complete(
 
 **`usage` is propagated, not recomputed.** oMLX's OpenAI-compatible response already reports `prompt_tokens`/`completion_tokens`/`time_to_first_token`/`prompt_tokens_per_second`/`generation_tokens_per_second` per call — exactly the per-call performance data M4.6's benchmarking needs. `CompletionUsage` (`src/modok/llm/models.py`) carries these through verbatim; a field a given backend doesn't report stays `None` rather than being estimated.
 
+## LiteLLM Backend & Accounting Correlation (M4D)
+
+LiteLLM (free, self-hosted) is reachable through the exact same backend abstraction as any other `protocol="openai"` entry — no new wire protocol, no gateway rewrite. What's new is a correlation channel and a fail-closed accounting check, both scoped to backends that opt in.
+
+**Backend config gains one new field**: `accounting: str | None = None`. When set to `"litellm"`, two things follow:
+
+1. **Config-load-time no-substitution guard.** `PolicyConfig`/gateway config loading raises `LLMConfigError` immediately if `mode="auto"` is combined with any backend entry carrying `accounting="litellm"` — an auto-escalating list must never be able to include a LiteLLM-accounted route. This is checked once, at load, not per-call, so a misconfiguration can't pass undetected through some calls and not others.
+2. **A pre-call fail-closed budget check** (`_check_litellm_budget_available`), run before the worker HTTP call: queries LiteLLM's own key/team spend-check endpoint (not `/health` — see rationale in ADR-0012) for real accounting data. If that can't be positively confirmed, the gateway raises `LLMBudgetUnavailableError(LLMGatewayError)` and makes no call. Independently, MODOK's own conservative admission ceiling (a small local config value, not delegated to LiteLLM) must also permit the call when the resolved backend is cloud-capable; this is checked even when LiteLLM's own budget check passes. Implements CTRL-PROP-018 (`docs/controller-property-register.md`).
+
+**`complete()` gains an optional `correlation` parameter:**
+
+```python
+@dataclass(frozen=True)
+class CorrelationIds:
+    project_slug: str
+    ticket_id: str              # the GitHub issue; no separate issue/task split exists yet
+    run_id: str
+    retry_count: int            # the attempt number, from the run ledger
+    request_id: str             # uuid4, minted once per complete() call
+
+async def complete(
+    messages: list[dict],
+    *,
+    backend_name: str,
+    correlation: CorrelationIds | None = None,
+    max_tokens: int | None = None,
+    enable_thinking: bool | None = None,
+    temperature: float | None = None,
+    timeout: float | None = None,
+    max_retries: int | None = None,
+) -> WorkerCompletionResult
+```
+
+`correlation`, when provided, is forwarded as the request body's `metadata` field — **only** for backends with `accounting="litellm"`; a non-LiteLLM backend (direct oMLX) never receives it, since there is no accounting store on the other end to correlate against. This keeps ADR-0007's pointer-first rule intact: the five identifiers are pointers into the controller's own run ledger, not content, and they're the only thing that crosses into LiteLLM's Postgres store.
+
+**Message-content logging is off by default** for any `accounting="litellm"` backend — the rendered LiteLLM config always carries `turn_off_message_logging: true`; `install.sh`/`health.sh` (`docs/llds/modok-platform-deployment.md`) additionally verify this against the actual Postgres data after a real call, not only the config intent.
+
+**Why a fifth error type instead of reusing `LLMUnavailableError`.** `LLMUnavailableError` means "all backends exhausted after retries" — a transport/availability claim. `LLMBudgetUnavailableError` is a distinct claim ("budget/accounting state could not be confirmed") that must never be retried into a different backend or silently treated as "try again" — conflating the two would let a budget-enforcement gap masquerade as an ordinary retryable failure.
+
 ## Backend Model
 
 The gateway supports two wire protocols:
@@ -202,9 +241,10 @@ class SimilarityProposal:
 
 ```python
 class LLMGatewayError(Exception): pass
-class LLMConfigError(LLMGatewayError): pass       # missing/invalid config
-class LLMUnavailableError(LLMGatewayError): pass  # all retries exhausted
-class LLMResponseError(LLMGatewayError): pass     # response failed validation
+class LLMConfigError(LLMGatewayError): pass             # missing/invalid config
+class LLMUnavailableError(LLMGatewayError): pass        # all retries exhausted
+class LLMResponseError(LLMGatewayError): pass           # response failed validation
+class LLMBudgetUnavailableError(LLMGatewayError): pass  # M4D: accounting/budget state could not be confirmed; fail closed
 ```
 
 ## Metadata Proposal Verifier
@@ -358,6 +398,10 @@ The LLM Gateway writes no nodes — it has no Quine ID concerns. Callers own nod
 | `repair_context` in `propose_metadata` | Optional parameter; gateway includes counterexamples in repair prompt when present | Separate `repair_metadata` function; always include repair context | Single function keeps the interface simple; `None` repair_context = initial call, non-None = repair call; no behavioral difference from gateway's perspective beyond prompt construction |
 | CEGIS repair iteration cap | 1 (total 2 LLM calls max per field set) | Unlimited; 2 or 3 iterations | One repair is sufficient to distinguish "model can self-correct" from "prompt needs improvement"; more iterations delay interactive `--fix` UX with diminishing returns |
 | Verifier location | `modok/ingestion/verifier.py`; not in gateway | `modok/llm/verifier.py` | Registry access required for slug/enum validation; gateway is stateless and registry-unaware |
+| LiteLLM reached via `accounting="litellm"` backend flag (M4D) | New optional field on a backend entry; drives config-load no-substitution guard + pre-call budget check | A separate top-level `[litellm]` config block | Keeps LiteLLM a special case of the existing backend abstraction, not a parallel configuration system |
+| Correlation forwarded only to `accounting="litellm"` backends (M4D) | `correlation` param on `complete()`, conditionally included in the request body | Always include correlation metadata regardless of backend | Direct oMLX has no accounting store to correlate against; sending it there would be a silent no-op at best, a leak of internal IDs to an unrelated server at worst |
+| Budget check queries LiteLLM's spend endpoint, not `/health` (M4D) | A positive accounting-data check | Trust `/health` as a proxy for "budget enforcement works" | `/health` proves the process answers HTTP, not that Postgres-backed spend tracking is live — conflating the two was identified as a real gap in ADR-0012's review |
+| `LLMBudgetUnavailableError` is its own type, not `LLMUnavailableError` (M4D) | Distinct exception | Reuse `LLMUnavailableError` | A budget-enforcement gap must never be treated as an ordinary retryable transport failure |
 
 ## Open Questions & Future Decisions
 

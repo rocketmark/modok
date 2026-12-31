@@ -406,6 +406,12 @@ pip install -e ".[dev]"
 
 ---
 
+## Optional — LiteLLM + PostgreSQL unified gateway (M4D)
+
+The steps above get Quine and a local LLM backend running directly. M4D adds an optional unified inference gateway (LiteLLM) with PostgreSQL-backed accounting — oMLX direct mode above keeps working unchanged either way. See [`docs/modok-platform-runbook.md`](modok-platform-runbook.md) for the full install/verify/backup/upgrade procedure and the `ops/modok-platform/` installer this project uses instead of manual steps.
+
+---
+
 ## Next step
 
 The platform is running but there's no project data yet. Continue to [`docs/project-setup.md`](project-setup.md) to add a project repo and run its first ingestion.

@@ -129,6 +129,7 @@ def invoke_worker(
     temperature: float = 0.0,
     max_output_tokens: int = 4000,
     timeout: float = 180.0,
+    retry_count: int = 0,
     modok_call: Callable[..., dict] = call_modok_json,
     write_input_file: Callable[[list[dict]], str] | None = None,
 ) -> WorkerInvocation:
@@ -175,6 +176,18 @@ def invoke_worker(
             str(temperature),
             "--timeout",
             str(timeout),
+            # M4D: correlation identifiers, forwarded only to LiteLLM-accounted
+            # backends by the gateway itself (docs/llds/llm-gateway.md); the
+            # controller always supplies them since it's the one place these
+            # IDs live (the run ledger), regardless of which backend is active.
+            "--project-slug",
+            packet.project_slug,
+            "--ticket-id",
+            packet.ticket_id,
+            "--run-id",
+            packet.run_id,
+            "--retry-count",
+            str(retry_count),
         ],
         # The --timeout flag above only bounds the inner HTTP call the
         # `modok llm-complete` subprocess makes; call_modok_json's own

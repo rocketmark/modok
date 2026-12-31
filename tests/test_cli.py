@@ -1747,6 +1747,70 @@ def test_llm_complete_missing_messages_exits_nonzero_prints_nothing_to_stdout(tm
     assert result.output == "" or not result.output.strip().startswith("{")
 
 
+# @spec LLM-LITELLM-005 (M4D)
+def test_llm_complete_builds_correlation_when_all_three_ids_given(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+    from modok.llm.models import CompletionUsage, WorkerCompletionResult
+
+    input_file = tmp_path / "input.json"
+    input_file.write_text(json.dumps({"messages": [{"role": "user", "content": "hi"}]}))
+    runner = CliRunner()
+    fake_result = WorkerCompletionResult(
+        content="OK.", backend_name="litellm", model="oMLX", finish_reason="stop",
+        usage=CompletionUsage(),
+    )
+
+    with patch(
+        "modok.cli.commands.llm_complete.complete", new=AsyncMock(return_value=fake_result)
+    ) as mock_complete:
+        result = runner.invoke(
+            cli,
+            [
+                "llm-complete",
+                "--backend-name", "litellm",
+                "--input-file", str(input_file),
+                "--project-slug", "stagehand",
+                "--ticket-id", "1001",
+                "--run-id", "run-1",
+                "--retry-count", "2",
+            ],
+        )
+
+    assert result.exit_code == 0
+    correlation = mock_complete.call_args.kwargs["correlation"]
+    assert correlation.project_slug == "stagehand"
+    assert correlation.ticket_id == "1001"
+    assert correlation.run_id == "run-1"
+    assert correlation.retry_count == 2
+    assert correlation.request_id  # minted, non-empty
+
+
+# @spec LLM-LITELLM-005 (M4D)
+def test_llm_complete_correlation_none_when_ids_not_given(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+    from modok.llm.models import CompletionUsage, WorkerCompletionResult
+
+    input_file = tmp_path / "input.json"
+    input_file.write_text(json.dumps({"messages": [{"role": "user", "content": "hi"}]}))
+    runner = CliRunner()
+    fake_result = WorkerCompletionResult(
+        content="OK.", backend_name="local-mlx-qwen", model="Qwen", finish_reason="stop",
+        usage=CompletionUsage(),
+    )
+
+    with patch(
+        "modok.cli.commands.llm_complete.complete", new=AsyncMock(return_value=fake_result)
+    ) as mock_complete:
+        result = runner.invoke(
+            cli, ["llm-complete", "--backend-name", "local-mlx-qwen", "--input-file", str(input_file)]
+        )
+
+    assert result.exit_code == 0
+    assert mock_complete.call_args.kwargs["correlation"] is None
+
+
 # @spec LLM-CLI-003
 def test_llm_complete_gateway_error_exits_nonzero_prints_nothing_to_stdout(tmp_path):
     from click.testing import CliRunner

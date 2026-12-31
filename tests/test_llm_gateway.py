@@ -15,6 +15,7 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 from modok.llm.errors import (
+    LLMBudgetUnavailableError,
     LLMConfigError,
     LLMGatewayError,
     LLMResponseError,
@@ -2596,3 +2597,238 @@ async def test_complete_defaults_timeout_and_retries_from_config():
     call_kwargs = mock_call.call_args.kwargs
     assert call_kwargs["timeout"] == 42
     assert call_kwargs["max_retries"] == 3
+
+
+# ---------------------------------------------------------------------------
+# M4D: LiteLLM backend, no-substitution guard, fail-closed budget check,
+# correlation forwarding. See docs/llds/llm-gateway.md "LiteLLM Backend &
+# Accounting Correlation (M4D)" and docs/specs/llm-gateway.md LLM-LITELLM-*.
+# ---------------------------------------------------------------------------
+
+
+def _litellm_backend(endpoint: str = "http://127.0.0.1:4000", model: str = "oMLX", api_key: str = "sk-scoped") -> dict:
+    return {
+        "name": "litellm",
+        "protocol": "openai",
+        "endpoint": endpoint,
+        "model": model,
+        "api_key": api_key,
+        "accounting": "litellm",
+    }
+
+
+def _mock_async_client(get_response) -> MagicMock:
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    client.get = AsyncMock(return_value=get_response)
+    return client
+
+
+def _fake_response(status_code: int, json_data: dict | None = None) -> MagicMock:
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.json = MagicMock(return_value=json_data or {})
+    return resp
+
+
+# @spec LLM-LITELLM-001
+def test_resolve_backends_raises_config_error_for_auto_mode_mixing_litellm_backend():
+    from modok.llm.gateway import _resolve_backends
+
+    cfg = make_worker_backends_config(
+        [_litellm_backend(), _openai_backend("http://x", "m")], mode="auto"
+    )
+    with pytest.raises(LLMConfigError):
+        _resolve_backends(cfg)
+
+
+# @spec LLM-LITELLM-001
+def test_resolve_backends_allows_single_litellm_backend_regardless_of_mode():
+    from modok.llm.gateway import _resolve_backends
+
+    cfg = make_worker_backends_config([_litellm_backend()], mode="auto")
+    backends = _resolve_backends(cfg)
+    assert backends[0]["accounting"] == "litellm"
+
+
+# @spec LLM-LITELLM-001
+def test_resolve_backends_allows_auto_mode_with_multiple_non_litellm_backends():
+    from modok.llm.gateway import _resolve_backends
+
+    cfg = make_worker_backends_config(
+        [_openai_backend("http://a", "m1"), _openai_backend("http://b", "m2")], mode="auto"
+    )
+    backends = _resolve_backends(cfg)
+    assert len(backends) == 2
+
+
+# @spec LLM-LITELLM-002, LLM-LITELLM-003
+@pytest.mark.asyncio
+async def test_check_litellm_budget_available_raises_when_spend_check_unreachable():
+    from modok.llm.gateway import _check_litellm_budget_available
+
+    import httpx as _httpx
+
+    client = _mock_async_client(None)
+    client.get = AsyncMock(side_effect=_httpx.ConnectError("refused"))
+    with patch("modok.llm.gateway.httpx.AsyncClient", return_value=client):
+        with pytest.raises(LLMBudgetUnavailableError):
+            await _check_litellm_budget_available("http://127.0.0.1:4000", "sk-scoped", 5.0)
+
+
+# @spec LLM-LITELLM-003
+@pytest.mark.asyncio
+async def test_check_litellm_budget_available_raises_when_no_spend_data_even_with_200():
+    from modok.llm.gateway import _check_litellm_budget_available
+
+    client = _mock_async_client(None)
+    client.get = AsyncMock(return_value=_fake_response(200, {"info": {"key_name": "modok"}}))
+    with patch("modok.llm.gateway.httpx.AsyncClient", return_value=client):
+        with pytest.raises(LLMBudgetUnavailableError):
+            await _check_litellm_budget_available("http://127.0.0.1:4000", "sk-scoped", 5.0)
+
+
+# @spec LLM-LITELLM-002 (regression: admin API lives at the server root, not under /v1)
+@pytest.mark.asyncio
+async def test_check_litellm_budget_available_strips_v1_suffix_from_endpoint():
+    from modok.llm.gateway import _check_litellm_budget_available
+
+    client = _mock_async_client(None)
+    client.get = AsyncMock(return_value=_fake_response(200, {"info": {"spend": 0.0}}))
+    with patch("modok.llm.gateway.httpx.AsyncClient", return_value=client):
+        await _check_litellm_budget_available("http://127.0.0.1:4000/v1", "sk-scoped", 5.0)
+
+    called_url = client.get.call_args.args[0]
+    assert called_url == "http://127.0.0.1:4000/key/info"
+
+
+# @spec LLM-LITELLM-002
+@pytest.mark.asyncio
+async def test_check_litellm_budget_available_passes_with_confirmed_spend_data():
+    from modok.llm.gateway import _check_litellm_budget_available
+
+    client = _mock_async_client(None)
+    client.get = AsyncMock(return_value=_fake_response(200, {"info": {"spend": 0.0, "max_budget": 10.0}}))
+    with patch("modok.llm.gateway.httpx.AsyncClient", return_value=client):
+        await _check_litellm_budget_available("http://127.0.0.1:4000", "sk-scoped", 5.0)  # no raise
+
+
+# @spec LLM-LITELLM-002, CTRL-PROP-018
+@pytest.mark.asyncio
+async def test_complete_raises_budget_unavailable_without_calling_worker_when_check_fails():
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config([_litellm_backend()])
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch(
+            "modok.llm.gateway._check_litellm_budget_available",
+            new_callable=AsyncMock,
+            side_effect=LLMBudgetUnavailableError("unreachable"),
+        ):
+            with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
+                with pytest.raises(LLMBudgetUnavailableError):
+                    await complete([{"role": "user", "content": "hi"}], backend_name="litellm")
+                mock_call.assert_not_called()
+
+
+# @spec LLM-LITELLM-003
+@pytest.mark.asyncio
+async def test_complete_fails_closed_even_when_health_would_look_fine():
+    """A mocked-healthy /health alone must not satisfy the budget check --
+    only _check_litellm_budget_available (which queries spend data, never
+    /health) gates the call. Simulating "health looks fine" here means:
+    nothing about a healthy process is consulted at all on this path."""
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config([_litellm_backend()])
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch(
+            "modok.llm.gateway._check_litellm_budget_available",
+            new_callable=AsyncMock,
+            side_effect=LLMBudgetUnavailableError("spend data unconfirmed"),
+        ):
+            with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
+                with pytest.raises(LLMBudgetUnavailableError):
+                    await complete([{"role": "user", "content": "hi"}], backend_name="litellm")
+                mock_call.assert_not_called()
+
+
+# @spec LLM-LITELLM-004, CTRL-PROP-018
+@pytest.mark.asyncio
+async def test_complete_raises_when_local_admission_ceiling_exhausted_even_if_litellm_budget_ok():
+    from modok.llm.gateway import complete
+    import modok.llm.gateway as gw
+
+    cloud_backend = {**_litellm_backend(), "cloud_capable": True}
+    cfg = make_worker_backends_config([cloud_backend], cloud_admission_ceiling=0)
+    gw._cloud_admission_calls_made = 0
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._check_litellm_budget_available", new_callable=AsyncMock):
+            with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
+                with pytest.raises(LLMBudgetUnavailableError):
+                    await complete([{"role": "user", "content": "hi"}], backend_name="litellm")
+                mock_call.assert_not_called()
+
+
+# @spec LLM-LITELLM-005
+@pytest.mark.asyncio
+async def test_complete_forwards_correlation_as_metadata_for_litellm_backend():
+    from modok.llm.gateway import complete
+    from modok.llm.models import CorrelationIds
+
+    cfg = make_worker_backends_config([_litellm_backend()])
+    correlation = CorrelationIds(
+        project_slug="stagehand", ticket_id="1001", run_id="run-1", retry_count=2, request_id="req-abc"
+    )
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._check_litellm_budget_available", new_callable=AsyncMock):
+            with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
+                mock_call.return_value = ("ok", {}, "stop", None)
+                await complete(
+                    [{"role": "user", "content": "hi"}], backend_name="litellm", correlation=correlation
+                )
+
+    metadata = mock_call.call_args.kwargs["metadata"]
+    assert metadata == {
+        "project_slug": "stagehand",
+        "ticket_id": "1001",
+        "run_id": "run-1",
+        "retry_count": 2,
+        "request_id": "req-abc",
+    }
+
+
+# @spec LLM-LITELLM-006
+@pytest.mark.asyncio
+async def test_complete_never_forwards_metadata_for_non_litellm_backend():
+    from modok.llm.gateway import complete
+    from modok.llm.models import CorrelationIds
+
+    cfg = make_worker_backends_config([_openai_backend("http://x", "m")])
+    correlation = CorrelationIds(
+        project_slug="stagehand", ticket_id="1001", run_id="run-1", retry_count=0, request_id="req-abc"
+    )
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = ("ok", {}, "stop", None)
+            await complete(
+                [{"role": "user", "content": "hi"}], backend_name="remote", correlation=correlation
+            )
+
+    assert mock_call.call_args.kwargs["metadata"] is None
+
+
+# @spec LLM-LITELLM-007
+@pytest.mark.asyncio
+async def test_complete_omits_metadata_when_correlation_is_none_even_for_litellm_backend():
+    from modok.llm.gateway import complete
+
+    cfg = make_worker_backends_config([_litellm_backend()])
+    with patch("modok.llm.gateway._load_config", return_value=cfg):
+        with patch("modok.llm.gateway._check_litellm_budget_available", new_callable=AsyncMock):
+            with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
+                mock_call.return_value = ("ok", {}, "stop", None)
+                await complete([{"role": "user", "content": "hi"}], backend_name="litellm")
+
+    assert mock_call.call_args.kwargs["metadata"] is None

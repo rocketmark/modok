@@ -9,6 +9,10 @@ Two arrows coexist in this repository as of the M0 architectural review (2026-12
 
 Cross-cutting architectural decisions spanning both planes live in `docs/adr/` (not edited in place once accepted — see `docs/adr/README.md`). Critical invariants are tracked in `docs/controller-property-register.md`.
 
+## Development Workflow (MANDATORY, applies across sessions)
+
+**Consult `docs/development-workflow.md` for how milestones move through issues, branches, PRs, and progress visibility** — tracking-issue-first, draft-PR-early, progress posted as it happens, autonomous within a milestone but gated at architectural reversals and real-machine side effects, ready-for-review (never merged) at the acceptance gate. This is process scaffolding around LID below, not a replacement for it.
+
 ## Linked-Intent Development (MANDATORY)
 
 **Consult the `linked-intent-dev` skill for ALL code changes, in either plane.** All changes flow through the arrow of intent in one direction:

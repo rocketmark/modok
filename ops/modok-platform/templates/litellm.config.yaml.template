@@ -1,0 +1,17 @@
+# Rendered by modok-platform install -- see docs/llds/modok-platform-deployment.md.
+# One deterministic route only. No fallbacks block, no duplicated model_name --
+# install.sh/health.sh lint the RENDERED file for both before starting LiteLLM
+# (docs/adr/0012: no automatic substitution, enforced at the LiteLLM layer too).
+
+model_list:
+  - model_name: oMLX
+    litellm_params:
+      model: openai/__OMLX_MODEL__
+      api_base: __OMLX_ENDPOINT__
+      api_key: "__OMLX_API_KEY__"
+
+general_settings:
+  master_key: __MASTER_KEY__
+  database_url: __DATABASE_URL__
+  turn_off_message_logging: true
+  disable_fallbacks: true
