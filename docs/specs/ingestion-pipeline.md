@@ -128,6 +128,14 @@ See `docs/testing-standard.md` for full definitions.
 
 ---
 
+## Retention Reporting (M3.3)
+
+- [x] **SI-RETAIN-001** [U]: The system shall report a `DocSection` node as orphaned when no `Feature` has a `DESCRIBED_BY` edge to it and no `Doc` has a `HAS_SECTION` edge to it. A `DocSection` with at least one incoming edge of either type shall not be reported.
+- [x] **SI-RETAIN-002** [U]: The retention report shall not modify, delete, or prune any node or edge. It shall be scoped to `DocSection` nodes only — `CustomerIssue`, `KnownIssue`, `Fix`, `ResolutionEvent`, `Investigation`/`InvestigationMilestone`/`FileEscalation`/`RootCauseEscalation`, CI/test-execution history, and dependency history shall never be reported or pruned by this mechanism.
+- [x] **SI-RETAIN-003** [U]: `modok retention-report --project {slug}` shall print the count and identity (doc path, heading slug, heading text) of every orphaned `DocSection` for the project, and with `--json` shall emit the same data as structured JSON via the CLI's standard `json_out` envelope.
+
+---
+
 ## Registry Location
 
 - [x] **SI-REG-001** [U]: The system shall load feature, module, error, and doc type registries from `{repo_root}/registries/` in the project repo, not from `~/.modok/`.

@@ -1555,3 +1555,61 @@ def test_init_assisted_prints_summary_to_stdout(tmp_path):
     assert "3" in out or "doc" in out.lower()
     assert "features.yml" in out
     assert "4" in out  # features.yml entry count
+
+
+# ---------------------------------------------------------------------------
+# SI-RETAIN-003 — modok retention-report
+# ---------------------------------------------------------------------------
+
+
+# @spec SI-RETAIN-003
+def test_retention_report_prints_orphan_count_and_identities(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+    from modok.ingestion.retention_report import OrphanedSection
+
+    config_path = write_config(tmp_path / "config.toml")
+    runner = CliRunner()
+    orphans = [OrphanedSection(doc_path="d.md", heading_slug="gone", heading_text="Gone Heading")]
+
+    with patch("modok.cli.config.CONFIG_PATH", config_path):
+        with patch("modok.cli.commands.retention_report.QuineClient") as mock_cls:
+            mock_cls.return_value.ping = AsyncMock(return_value=True)
+            with patch(
+                "modok.cli.commands.retention_report.find_orphaned_doc_sections",
+                new=AsyncMock(return_value=orphans),
+            ):
+                result = runner.invoke(cli, ["retention-report", "--project", "stagehand"])
+
+    assert result.exit_code == 0
+    assert "1" in result.output
+    assert "d.md" in result.output
+    assert "gone" in result.output
+    assert "read-only" in result.output.lower()
+
+
+# @spec SI-RETAIN-003
+def test_retention_report_json_output(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+    from modok.ingestion.retention_report import OrphanedSection
+
+    config_path = write_config(tmp_path / "config.toml")
+    runner = CliRunner()
+    orphans = [OrphanedSection(doc_path="d.md", heading_slug="gone", heading_text="Gone Heading")]
+
+    with patch("modok.cli.config.CONFIG_PATH", config_path):
+        with patch("modok.cli.commands.retention_report.QuineClient") as mock_cls:
+            mock_cls.return_value.ping = AsyncMock(return_value=True)
+            with patch(
+                "modok.cli.commands.retention_report.find_orphaned_doc_sections",
+                new=AsyncMock(return_value=orphans),
+            ):
+                result = runner.invoke(
+                    cli, ["retention-report", "--project", "stagehand", "--json"]
+                )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["count"] == 1
+    assert payload["orphaned_doc_sections"][0]["doc_path"] == "d.md"

@@ -120,6 +120,49 @@ class FakeGraphClient:
             }
             return [[v] for v in values]
 
+        node_scan_match = re.match(
+            r"MATCH \((\w+)\) WHERE \1\.node_type = '(\w+)' AND \1\.project_slug = \$(\w+) "
+            r"RETURN (.+)$",
+            cypher,
+        )
+        if node_scan_match:
+            # M3.3 retention report: full project-scoped node scan,
+            # projecting several fields per row (not DISTINCT-collapsed).
+            var, node_type, param_name, return_clause = node_scan_match.groups()
+            project = params[param_name]
+            fields = [
+                m.group(1) for m in re.finditer(rf"\b{var}\.(\w+)\s+AS\s+\w+", return_clause)
+            ]
+            rows = []
+            for props in self.nodes.values():
+                if props.get("node_type") == node_type and props.get("project_slug") == project:
+                    rows.append([props.get(f) for f in fields])
+            return rows
+
+        prop_traversal_match = re.match(
+            r"MATCH \((\w+)\)-\[:(\w+)\]->\((\w+)\) WHERE \1\.project_slug = \$(\w+) "
+            r"RETURN (.+)$",
+            cypher,
+        )
+        if prop_traversal_match:
+            # M3.3 retention report: enumerate every edge of a type whose
+            # SOURCE matches a property filter (not an id lookup), covering
+            # all sources at once rather than one Feature/Doc at a time.
+            src_var, edge_type, tgt_var, param_name, return_clause = prop_traversal_match.groups()
+            project = params[param_name]
+            fields = [
+                m.group(1) for m in re.finditer(rf"\b{tgt_var}\.(\w+)\s+AS\s+\w+", return_clause)
+            ]
+            rows = []
+            for f, et, t in self.edges:
+                if et != edge_type:
+                    continue
+                if self.nodes.get(f, {}).get("project_slug") != project:
+                    continue
+                tgt_props = self.nodes.get(t, {})
+                rows.append([tgt_props.get(field) for field in fields])
+            return rows
+
         if re.search(r"SET\s+n\.status\s*=", cypher):
             node_id = _resolve_idfrom(cypher, params)
             type_match = re.search(r"node_type\s*=\s*'(\w+)'", cypher)
