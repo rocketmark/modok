@@ -28,6 +28,7 @@ from modok.ingestion.dependency_ingestion import (
     reconcile_dependency_change_edges,
     run_dependency_ingestion_cycle,
 )
+from modok.ingestion.event_journal import prune_journal
 from modok.ingestion.github import GithubIngester, reconcile_deleted_tickets, save_last_github_sync
 from modok.quine.client import QuineClient
 from modok.webhook.models import IngestEvent, WebhookConfig
@@ -101,6 +102,17 @@ class GitHubPollAdapter:
                 continue
 
             save_last_github_sync(CONFIG_PATH, project.slug, sync_start)
+
+            # @spec SI-JOURNAL-011 -- hard-ceiling retention; a visible
+            # stderr warning, matching this poll cycle's existing warning
+            # convention, not IngestionReport (the poll cycle doesn't use
+            # it -- see docs/llds/event-journal.md).
+            try:
+                pruned = prune_journal()
+                if pruned:
+                    print(f"github-poll: event journal pruned {pruned} rows (storage ceiling)", file=sys.stderr)
+            except Exception as exc:
+                print(f"github-poll: event journal pruning failed: {exc}", file=sys.stderr)
 
             # @spec GHING-DEL-009, GHING-DEL-010
             try:

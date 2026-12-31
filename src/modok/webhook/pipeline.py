@@ -18,6 +18,7 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
+from modok.ingestion.event_journal import append_journal_entry
 from modok.quine.models import CustomerIssue, Fix
 from modok.webhook.models import (
     CustomerIssueData,
@@ -44,6 +45,12 @@ def run_ingest_event(event: IngestEvent, quine_client: Any) -> int:
     """
     if event.kind == "customer_issue":
         assert isinstance(event.data, CustomerIssueData)
+        # @spec SI-JOURNAL-001, SI-JOURNAL-003, SI-JOURNAL-004 -- journal the
+        # event before the Quine write, so a journal failure never leaves a
+        # half-written node, and propagates uncaught so the calling
+        # poll-cycle batch's sync cursor does not advance for this batch
+        # (docs/adr/0008-durable-event-journal.md).
+        append_journal_entry(event)
         node = CustomerIssue(
             node_type="CustomerIssue",
             project_slug=event.project_slug,

@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import json
 import sys
 
 import click
 
 from modok.cli.config import ModokConfig
 from modok.cli.commands._output import require_quine
+from modok.cli.output import json_out
 from modok.ingestion.registry import Registry
 from modok.quine.client import QuineClient
 from modok.retrieval.engine import retrieve
@@ -91,7 +91,8 @@ def retrieve_cmd(project: str, ticket: str | None, node_id: int | None, stream_m
         resolved_id = rows[0][0]
 
     def _on_progress(step: str, partial) -> None:
-        sys.stdout.write(json.dumps({"step": step, "data": dataclasses.asdict(partial)}) + "\n")
+        # @spec CLI-JSON-002
+        sys.stdout.write(json_out({"step": step, "data": dataclasses.asdict(partial)}) + "\n")
         sys.stdout.flush()
 
     try:
@@ -120,9 +121,11 @@ def retrieve_cmd(project: str, ticket: str | None, node_id: int | None, stream_m
         raise SystemExit(2)
 
     if stream_mode:
+        # @spec CLI-JSON-002
         sys.stdout.write(
-            json.dumps({"step": "complete", "data": dataclasses.asdict(packet)}) + "\n"
+            json_out({"step": "complete", "data": dataclasses.asdict(packet)}) + "\n"
         )
         sys.stdout.flush()
     else:
-        click.echo(json.dumps(dataclasses.asdict(packet)))
+        # @spec CLI-JSON-001
+        click.echo(json_out(dataclasses.asdict(packet)))

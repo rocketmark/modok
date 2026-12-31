@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "modok-controller"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.13.4",
+    "click>=8.0",
+    "httpx>=0.28.1",
+]
+
+[project.scripts]
+modok-controller = "modok_controller.cli:cli"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "hypothesis>=6.157.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/modok_controller"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+src = ["src"]
+line-length = 100
+
+[tool.mypy]
+strict = true
+mypy_path = "src"

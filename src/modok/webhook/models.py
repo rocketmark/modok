@@ -34,6 +34,15 @@ class CustomerIssueData:
     status: str
     source_system: str
     ticket_kind: str | None = None
+    # @spec GHING-ISSUE-004 -- raw label names, for M1.2b's trigger-label
+    # check (a single derived ticket_kind category can't express "does this
+    # issue currently carry modok:ready"). A tuple, not a list, so this
+    # frozen dataclass stays hashable.
+    labels: tuple[str, ...] = ()
+    # @spec GHING-ISSUE-005 -- the issue's own author, for M1.3's
+    # issue_author field (distinct from authorizing_actor -- never
+    # conflated even when the same person, ADR-0009).
+    author_login: str | None = None
 
 
 @dataclass(frozen=True, eq=True)

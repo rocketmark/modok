@@ -75,6 +75,7 @@ def _make_issue_payload(
     state: str = "open",
     action: str = "opened",
     labels: list[str] | None = None,
+    login: str = "alice",
 ) -> dict:
     return {
         "action": action,
@@ -84,6 +85,7 @@ def _make_issue_payload(
             "body": body,
             "state": state,
             "labels": [{"name": name} for name in (labels or [])],
+            "user": {"login": login},
         },
     }
 
@@ -650,6 +652,29 @@ def test_gh_issue_actions_produce_customer_issue(action):
     assert event.kind == "customer_issue"
 
 
+# @spec GHING-ISSUE-004
+def test_gh_issue_webhook_passes_raw_labels_through():
+    """Parity with the poll path (test_ingest_issue_passes_raw_labels_to_customer_issue_data
+    in tests/test_ingestion_github.py) -- both normalization paths must produce
+    identical CustomerIssueData, labels included, per HLD Key Design Decision #12."""
+    from modok.webhook.adapters.github import GitHubAdapter
+
+    adapter = GitHubAdapter()
+    payload = _make_issue_payload(labels=["modok:ready", "bug"])
+    event = adapter.normalize_event(payload, "issues")
+    assert event.data.labels == ("modok:ready", "bug")
+
+
+# @spec GHING-ISSUE-005
+def test_gh_issue_webhook_passes_author_login_through():
+    from modok.webhook.adapters.github import GitHubAdapter
+
+    adapter = GitHubAdapter()
+    payload = _make_issue_payload(login="dave")
+    event = adapter.normalize_event(payload, "issues")
+    assert event.data.author_login == "dave"
+
+
 def test_gh_merged_pr_produces_fix():
     # @spec WH-GH-004
     from modok.webhook.adapters.github import GitHubAdapter
@@ -1062,6 +1087,61 @@ def test_ingest_event_no_adapter_branching_in_pipeline():
     # source_system differs but node type must not — no adapter-identity branching
     assert gh_node.source_system != tkt_node.source_system
     assert type(gh_node) is type(tkt_node)
+
+
+# ---------------------------------------------------------------------------
+# SI-JOURNAL-001, SI-JOURNAL-003, SI-JOURNAL-004 — event journal write
+# precedes the Quine write and a journal failure propagates uncaught
+# ---------------------------------------------------------------------------
+
+
+# @spec SI-JOURNAL-001, SI-JOURNAL-003
+def test_customer_issue_branch_journals_before_quine_write():
+    from modok.webhook.server import run_ingest_event
+
+    event = IngestEvent(
+        kind="customer_issue",
+        project_slug="test-project",
+        data=CustomerIssueData(
+            ticket_id="1", summary="issue", raw_text="body", status="open", source_system="github"
+        ),
+    )
+    mock_client = AsyncMock()
+    mock_client.upsert_node = AsyncMock(return_value=None)
+
+    calls: list[str] = []
+    with patch(
+        "modok.webhook.pipeline.append_journal_entry",
+        side_effect=lambda *a, **k: calls.append("journal") or 1,
+    ):
+        mock_client.upsert_node.side_effect = lambda *a, **k: calls.append("quine")
+        run_ingest_event(event, mock_client)
+
+    assert calls == ["journal", "quine"]
+
+
+# @spec SI-JOURNAL-004
+def test_journal_write_failure_propagates_and_skips_quine_write():
+    from modok.webhook.server import run_ingest_event
+
+    event = IngestEvent(
+        kind="customer_issue",
+        project_slug="test-project",
+        data=CustomerIssueData(
+            ticket_id="1", summary="issue", raw_text="body", status="open", source_system="github"
+        ),
+    )
+    mock_client = AsyncMock()
+    mock_client.upsert_node = AsyncMock(return_value=None)
+
+    with patch(
+        "modok.webhook.pipeline.append_journal_entry",
+        side_effect=RuntimeError("disk full"),
+    ):
+        with pytest.raises(RuntimeError, match="disk full"):
+            run_ingest_event(event, mock_client)
+
+    mock_client.upsert_node.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
