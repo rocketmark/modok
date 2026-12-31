@@ -168,3 +168,37 @@ def test_classify_actor_type_mapping(github_type, expected):
     from modok_controller.github_api import _classify_actor_type
 
     assert _classify_actor_type(github_type) == expected
+
+
+# @spec CTRL-GHAPI-008
+def test_list_pull_requests_returns_parsed_json():
+    def handler(request):
+        assert request.url.params["head"] == "rocketmark:modok-run/run-1"
+        return httpx.Response(200, json=[{"number": 1, "body": "<!-- modok-controller:run=run-1:pr -->"}])
+
+    api = HttpGitHubApi(client=_client(handler))
+    prs = api.list_pull_requests("rocketmark/stagehand", "modok-run/run-1")
+    assert prs[0]["number"] == 1
+
+
+# @spec CTRL-GHAPI-009
+def test_create_pull_request_sends_expected_body_and_returns_url():
+    captured = {}
+
+    def handler(request):
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(201, json={"html_url": "https://github.com/rocketmark/stagehand/pull/5"})
+
+    api = HttpGitHubApi(client=_client(handler))
+    url = api.create_pull_request(
+        "rocketmark/stagehand", "modok-run/run-1", "main", "Fix widget", "body text", draft=True
+    )
+
+    assert captured["body"] == {
+        "title": "Fix widget",
+        "body": "body text",
+        "head": "modok-run/run-1",
+        "base": "main",
+        "draft": True,
+    }
+    assert url == "https://github.com/rocketmark/stagehand/pull/5"

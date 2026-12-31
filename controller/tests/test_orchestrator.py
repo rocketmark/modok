@@ -7,6 +7,9 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
+from modok_controller import draft_pr as draft_pr_module
 from modok_controller.candidate_events import content_hash as compute_content_hash
 from modok_controller.execution import StepResult
 from modok_controller.policy import ActorType, ProjectPolicy
@@ -18,17 +21,35 @@ _ENTRY_CONTENT_HASH = compute_content_hash(
 )
 
 #: This module tests the CYCLE's own resumability/idempotency logic
-#: (CTRL-ORCH-*) -- what EXECUTING/VERIFYING actually do is
-#: modok_controller.execution's own concern, covered by test_execution.py.
-#: These trivial-success fakes stand in for them here, reinstating the
-#: exact "always succeeds" semantics these tests were written against
-#: before M4.4 gave EXECUTING/VERIFYING real work.
+#: (CTRL-ORCH-*) -- what EXECUTING/VERIFYING/the draft-PR step actually do
+#: is modok_controller.execution's/draft_pr's own concern, covered by
+#: test_execution.py/test_draft_pr.py. These trivial-success fakes stand
+#: in for them here, reinstating the exact "always succeeds" semantics
+#: these tests were written against before M4.4/M4.5 gave those steps
+#: real work. Flipping PRODUCTION_EXECUTION_ENABLED here is scoped to
+#: this test module only (monkeypatch, auto-restored) and is paired with
+#: a fake GitHubPrApi that never makes a real network call -- this is
+#: "isolated fixtures," not production enablement.
 _ALWAYS_ADVANCE = StepResult(outcome="advance", reason="fake success")
+
+
+class _FakeGitHubPrApi:
+    def list_pull_requests(self, repo, head_branch):
+        return []
+
+    def create_pull_request(self, repo, head_branch, base_branch, title, body, *, draft):
+        return "https://example.invalid/pr/1"
+
+
+@pytest.fixture(autouse=True)
+def _production_gate_open_for_fake_api_only(monkeypatch):
+    monkeypatch.setattr(draft_pr_module, "PRODUCTION_EXECUTION_ENABLED", True)
 
 
 def run_cycle(*args, **kwargs):
     kwargs.setdefault("run_executing_step_fn", lambda *a, **k: _ALWAYS_ADVANCE)
     kwargs.setdefault("run_verifying_step_fn", lambda *a, **k: _ALWAYS_ADVANCE)
+    kwargs.setdefault("github_api_fn", lambda: _FakeGitHubPrApi())
     return _real_run_cycle(*args, **kwargs)
 
 
@@ -330,3 +351,20 @@ def test_executing_retry_exhausted_fails_run(tmp_path):
 
     run_id_rows = sqlite3.connect(str(path)).execute("SELECT run_id, state FROM runs").fetchall()
     assert any(state == "FAILED" for _, state in run_id_rows)
+
+
+# @spec CTRL-ORCH-009 (via draft_pr's own gate)
+def test_review_ready_stays_pending_when_production_gate_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(draft_pr_module, "PRODUCTION_EXECUTION_ENABLED", False)  # the real default
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1)])
+
+    result = run_cycle(
+        "stagehand", _policy(), path=path, modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(),
+    )
+
+    assert result.completed == []
+    assert result.blocked == []
+    run_id_rows = sqlite3.connect(str(path)).execute("SELECT run_id, state FROM runs").fetchall()
+    assert any(state == "REVIEW_READY" for _, state in run_id_rows)

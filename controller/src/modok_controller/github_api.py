@@ -71,6 +71,33 @@ class HttpGitHubApi:
         resp = self._client.post(url, headers=_headers(), json={"body": body})
         resp.raise_for_status()
 
+    def list_pull_requests(self, repo: str, head_branch: str) -> list[dict]:
+        # @spec CTRL-GHAPI-008 -- M4.5's draft_pr.open_draft_pr idempotency
+        # check. NOT YET VERIFIED AGAINST THE REAL GITHUB API, same caveat
+        # as the rest of this class -- and PRODUCTION_EXECUTION_ENABLED
+        # stays False (pending #45) regardless of this method's own
+        # correctness.
+        owner = repo.split("/", 1)[0]
+        url = f"{GITHUB_API_BASE}/repos/{repo}/pulls"
+        resp = self._client.get(
+            url, headers=_headers(), params={"head": f"{owner}:{head_branch}", "state": "all"}
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def create_pull_request(
+        self, repo: str, head_branch: str, base_branch: str, title: str, body: str, *, draft: bool
+    ) -> str:
+        # @spec CTRL-GHAPI-009 -- same not-yet-live-verified caveat as above.
+        url = f"{GITHUB_API_BASE}/repos/{repo}/pulls"
+        resp = self._client.post(
+            url,
+            headers=_headers(),
+            json={"title": title, "body": body, "head": head_branch, "base": base_branch, "draft": draft},
+        )
+        resp.raise_for_status()
+        return resp.json().get("html_url", "")
+
 
 def _classify_actor_type(github_user_type: str) -> ActorType:
     # @spec CTRL-GHAPI-007

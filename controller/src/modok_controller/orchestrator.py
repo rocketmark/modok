@@ -6,7 +6,7 @@ those no-ops with real work (modok_controller.execution) -- compile
 context, invoke the worker, validate, apply, test, with bounded repairs
 resumed through the existing RETRY_WAIT state rather than a new mechanism.
 
-@spec CTRL-ORCH-001 through CTRL-ORCH-008, CTRL-EXEC-009, CTRL-EXEC-010
+@spec CTRL-ORCH-001 through CTRL-ORCH-009, CTRL-EXEC-009, CTRL-EXEC-010
 """
 
 from __future__ import annotations
@@ -16,12 +16,15 @@ from pathlib import Path
 from typing import Callable
 
 from modok_controller.candidate_events import candidates_for_project, consume_once
+from modok_controller.draft_pr import GitHubPrApi, ProductionExecutionDisabledError, open_draft_pr
 from modok_controller.execution import (
     MAX_REPAIR_ATTEMPTS,
     StepResult,
+    build_task_result,
     run_executing_step as _default_run_executing_step,
     run_verifying_step as _default_run_verifying_step,
 )
+from modok_controller.github_api import HttpGitHubApi
 from modok_controller.modok_cli import call_modok_json
 from modok_controller.policy import ProjectPolicy
 from modok_controller.run_ledger import (
@@ -70,6 +73,7 @@ def _advance_run(
     *,
     run_executing_step_fn: Callable[..., StepResult] = _default_run_executing_step,
     run_verifying_step_fn: Callable[..., StepResult] = _default_run_verifying_step,
+    github_api_fn: Callable[[], GitHubPrApi] = HttpGitHubApi,
 ) -> None:
     """Drive a run forward from wherever it currently is -- never re-doing
     a step already committed, never skipping a run that stopped partway
@@ -156,7 +160,27 @@ def _advance_run(
             transition(run_id, "RETRY_WAIT", reason=verify_result.reason, path=path)
             return
 
+    # M4.5: open a draft PR before marking COMPLETED -- "completed" for
+    # this gate means "turned into a draft PR," not just "tests passed."
+    # PRODUCTION_EXECUTION_ENABLED stays False pending #45; a run simply
+    # stays at REVIEW_READY (not an error, not BLOCKED) until it flips --
+    # the next cycle after it does picks this run up automatically.
     if state == "REVIEW_READY":
+        task_result = build_task_result(run)
+        head_branch = f"modok-run/{run_id}"
+        try:
+            open_draft_pr(
+                run_id,
+                policy.repo,
+                run["ticket_id"],
+                head_branch,
+                policy.allowed_branch,
+                task_result,
+                github_api_fn(),
+                path=path,
+            )
+        except ProductionExecutionDisabledError:
+            return
         transition(run_id, "COMPLETED", path=path)
         _cleanup_run_worktree(run, policy, path=path)
 
@@ -186,6 +210,7 @@ def run_cycle(
     path: Path | None = None,
     run_executing_step_fn: Callable[..., StepResult] = _default_run_executing_step,
     run_verifying_step_fn: Callable[..., StepResult] = _default_run_verifying_step,
+    github_api_fn: Callable[[], GitHubPrApi] = HttpGitHubApi,
 ) -> CycleResult:
     # @spec CTRL-ORCH-001
     consume_result = consume_once(project_slug, policy, path=path, modok_call=modok_call)
@@ -219,6 +244,7 @@ def run_cycle(
                 path,
                 run_executing_step_fn=run_executing_step_fn,
                 run_verifying_step_fn=run_verifying_step_fn,
+                github_api_fn=github_api_fn,
             )
         except LiveFetchError:
             # @spec CTRL-ORCH-008 -- isolate a live-fetch failure to this one

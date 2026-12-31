@@ -17,11 +17,12 @@ auto-retrying would require persisting an updated WorkPacket/allowed-path
 set across calls for a case this milestone's fixtures don't yet need.
 See docs/llds/ctrl-execution.md Open Questions.
 
-@spec CTRL-EXEC-001 through CTRL-EXEC-010
+@spec CTRL-EXEC-001 through CTRL-EXEC-011
 """
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -30,6 +31,7 @@ from modok_controller.capabilities.patch_apply import apply_patch
 from modok_controller.capabilities.runners import run_approved_command
 from modok_controller.capability import CapabilityResult
 from modok_controller.context_compiler import CompiledContext, compile_context
+from modok_controller.draft_pr import TaskResult
 from modok_controller.patch_proposal import PatchProposal, PatchProposalError, parse_patch_proposal
 from modok_controller.work_packet import WorkPacket, pack_work_packet, save_work_packet
 from modok_controller.worker_adapter import WorkerInvocation, invoke_worker
@@ -167,4 +169,31 @@ def run_verifying_step(
         outcome="retry",
         reason=f"tests failed: {result.stderr_excerpt or result.stdout_excerpt or result.error_message}",
         commands_executed=("pytest",),
+    )
+
+
+# @spec CTRL-EXEC-011
+def build_task_result(
+    run: dict, *, worktree_handle_for_fn=worktree_handle_for
+) -> TaskResult:
+    """Built fresh from the real worktree's uncommitted diff at
+    REVIEW_READY, rather than carried in memory from the EXECUTING call
+    that applied the patch -- correct even when REVIEW_READY is reached
+    on a later orchestrator call than the one that did the work."""
+    handle = worktree_handle_for_fn(run["run_id"], run["pinned_content_hash"])
+    diff_proc = subprocess.run(
+        ["git", "-C", str(handle.path), "diff", "--name-only"], capture_output=True, text=True
+    )
+    changed_paths = tuple(sorted(p for p in diff_proc.stdout.splitlines() if p))
+
+    return TaskResult(
+        schema_version=1,
+        run_id=run["run_id"],
+        status="completed",
+        changed_paths=changed_paths,
+        commands_executed=("pytest",),
+        verified=True,
+        evidence_pointers=(f"worktree:{handle.path}",),
+        unresolved_concerns=(),
+        proposed_next_action="Review and merge the proposed change.",
     )
