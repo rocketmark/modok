@@ -64,7 +64,7 @@ def test_build_worker_messages_marks_stale_reference_reason_not_content():
 def test_invoke_worker_calls_llm_complete_with_worker_backend_and_disabled_thinking():
     captured = {}
 
-    def fake_modok_call(args):
+    def fake_modok_call(args, **kwargs):
         captured["args"] = args
         return {
             "content": '{"ok": true}',
@@ -92,7 +92,7 @@ def test_invoke_worker_calls_llm_complete_with_worker_backend_and_disabled_think
 def test_invoke_worker_respects_enable_thinking_override():
     captured = {}
 
-    def fake_modok_call(args):
+    def fake_modok_call(args, **kwargs):
         captured["args"] = args
         return {
             "content": "x",
@@ -121,7 +121,7 @@ def test_invoke_worker_writes_messages_to_input_file():
         written["messages"] = messages
         return "/tmp/fake-input.json"
 
-    def fake_modok_call(args):
+    def fake_modok_call(args, **kwargs):
         assert args[args.index("--input-file") + 1] == "/tmp/fake-input.json"
         return {"content": "x", "model": "m", "backend_name": "b", "finish_reason": "stop", "usage": {}}
 
@@ -137,7 +137,7 @@ def test_invoke_worker_real_write_input_file_produces_readable_json(tmp_path, mo
 
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
 
-    def fake_modok_call(args):
+    def fake_modok_call(args, **kwargs):
         input_path = args[args.index("--input-file") + 1]
         with open(input_path) as f:
             data = json.load(f)
@@ -145,3 +145,40 @@ def test_invoke_worker_real_write_input_file_produces_readable_json(tmp_path, mo
         return {"content": "x", "model": "m", "backend_name": "b", "finish_reason": "stop", "usage": {}}
 
     invoke_worker(_packet(), modok_call=fake_modok_call)
+
+
+# @spec CTRL-ROUTE-006
+def test_invoke_worker_passes_subprocess_timeout_longer_than_inner_timeout():
+    """Regression test: a prior version passed --timeout to the inner
+    `modok llm-complete` call but never raised call_modok_json's own
+    30s-default subprocess-wait timeout to match -- a real worker call
+    with a generous inner timeout was still killed after 30s. Found via
+    M4.6's real benchmark run, not a mocked test."""
+    captured = {}
+
+    def fake_modok_call(args, **kwargs):
+        captured["kwargs"] = kwargs
+        return {"content": "x", "model": "m", "backend_name": "b", "finish_reason": "stop", "usage": {}}
+
+    invoke_worker(
+        _packet(),
+        timeout=180.0,
+        modok_call=fake_modok_call,
+        write_input_file=lambda messages: "/tmp/fake-input.json",
+    )
+
+    assert captured["kwargs"]["timeout"] >= 180.0
+
+
+# @spec CTRL-ROUTE-007
+def test_invoke_worker_defaults_to_temperature_zero():
+    captured = {}
+
+    def fake_modok_call(args, **kwargs):
+        captured["args"] = args
+        return {"content": "x", "model": "m", "backend_name": "b", "finish_reason": "stop", "usage": {}}
+
+    invoke_worker(_packet(), modok_call=fake_modok_call, write_input_file=lambda messages: "/tmp/fake-input.json")
+
+    args = captured["args"]
+    assert args[args.index("--temperature") + 1] == "0.0"

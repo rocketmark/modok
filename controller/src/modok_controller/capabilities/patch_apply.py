@@ -60,8 +60,16 @@ def apply_patch(worktree_path: Path, diff_text: str, allowed_paths: tuple[str, .
         patch_file = fd.name
 
     try:
+        # --recount: recompute each hunk's @@ -a,b +c,d @@ line totals from
+        # its actual body instead of trusting the header. Found empirically
+        # during M4.6's benchmark run that Qwen3.8-27B-4bit reliably
+        # miscounts these totals by one even when the added/removed
+        # content itself is correct -- git's own line-by-line hunk
+        # matching still rejects a genuinely incoherent diff with
+        # --recount; it only stops trusting a header count a model is
+        # known to get wrong.
         check = subprocess.run(
-            ["git", "-C", str(worktree_path), "apply", "--check", patch_file],
+            ["git", "-C", str(worktree_path), "apply", "--check", "--recount", patch_file],
             capture_output=True,
             text=True,
         )
@@ -75,7 +83,7 @@ def apply_patch(worktree_path: Path, diff_text: str, allowed_paths: tuple[str, .
 
         # @spec CTRL-APPLY-005
         applied = subprocess.run(
-            ["git", "-C", str(worktree_path), "apply", patch_file],
+            ["git", "-C", str(worktree_path), "apply", "--recount", patch_file],
             capture_output=True,
             text=True,
         )

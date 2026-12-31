@@ -64,6 +64,18 @@ contradicts the acceptance criteria), set completion_status to "blocked" \
 and explain why in "explanation". Leave "diff" empty.
 - Never propose a shell command, script, or any form of code execution. \
 Your only output is the diff itself.
+- The diff must be valid `git apply` input exactly: every hunk's \
+`@@ -a,b +c,d @@` line counts must match the number of context/removed \
+lines (b) and context/added lines (d) you actually include, every \
+unchanged and removed line starts with a single space or "-", every \
+added line starts with "+", and the file's own trailing newline is \
+preserved (the diff's last line must end with a real newline character \
+if the file it targets ends with one). A worked example, fixing a file \
+whose original content is exactly "def f():\\n    pass\\n":
+
+{"base_revision": "<sha>", "completion_status": "complete", "diff": \
+"--- a/x.py\\n+++ b/x.py\\n@@ -1,2 +1,3 @@\\n def f():\\n-    pass\\n+ \
+   if True:\\n+        pass\\n", "explanation": "..."}
 """
 
 
@@ -114,6 +126,7 @@ def invoke_worker(
     *,
     backend_name: str = WORKER_BACKEND_NAME,
     enable_thinking: bool = WORKER_ENABLE_THINKING,
+    temperature: float = 0.0,
     max_output_tokens: int = 4000,
     timeout: float = 180.0,
     modok_call: Callable[..., dict] = call_modok_json,
@@ -124,7 +137,15 @@ def invoke_worker(
     see docs/llds/ctrl-worker-adapter.md for why a classifier isn't built
     this milestone. Calls `modok llm-complete` through the existing
     CLI/JSON boundary module (modok_cli.call_modok_json), never importing
-    modok.llm.gateway directly (ADR-0001)."""
+    modok.llm.gateway directly (ADR-0001).
+
+    temperature defaults to 0.0 -- found during M4.6's benchmark run that
+    omitting it (the gateway's own default when temperature=None) left
+    the server's own sampling temperature in effect, producing visibly
+    different diffs (one well-formed, one malformed) across otherwise
+    identical calls. A controller-driven worker call should be as
+    deterministic as the model allows; 0.0 is the right default for this
+    role, not a per-call judgment call."""
     messages = build_worker_messages(packet)
 
     if write_input_file is None:
@@ -150,9 +171,20 @@ def invoke_worker(
             "--max-tokens",
             str(max_output_tokens),
             "--enable-thinking" if enable_thinking else "--disable-thinking",
+            "--temperature",
+            str(temperature),
             "--timeout",
             str(timeout),
-        ]
+        ],
+        # The --timeout flag above only bounds the inner HTTP call the
+        # `modok llm-complete` subprocess makes; call_modok_json's own
+        # subprocess-wait timeout is a second, independent timeout that
+        # defaults to 30s. Without this, a real worker call with a
+        # generous inner timeout was still being killed by the OUTER
+        # subprocess wait after 30s -- confirmed empirically during
+        # M4.6's benchmark run, not assumed. A small buffer accounts for
+        # process startup/shutdown overhead beyond the HTTP call itself.
+        timeout=timeout + 10.0,
     )
     return WorkerInvocation(
         raw_content=payload["content"],

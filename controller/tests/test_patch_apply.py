@@ -88,3 +88,41 @@ def test_apply_patch_new_file_accepted(repo):
 
     assert result.status == "ok"
     assert (repo / "new.py").read_text().strip() == "print('hi')"
+
+
+# @spec CTRL-APPLY-006
+def test_apply_patch_tolerates_miscounted_hunk_header(repo):
+    """Regression test: a real, reproducible Qwen3.8-27B-4bit output
+    pattern -- correct content, but the @@ -a,b +c,d @@ header's `d`
+    count is off by one. --recount (added to apply_patch) must still
+    accept this, since git's own content/context matching is the real
+    safety check, not the header arithmetic a model is known to get
+    wrong."""
+    miscounted_diff = (
+        "--- a/widget.py\n"
+        "+++ b/widget.py\n"
+        "@@ -1,2 +1,5 @@\n"  # correct count would be +1,4, not +1,5
+        " def f():\n"
+        "+    if True:\n"
+        "+        pass\n"
+        "     pass\n"
+    )
+    result = apply_patch(repo, miscounted_diff, allowed_paths=("widget.py",))
+    assert result.status == "ok"
+
+
+# @spec CTRL-APPLY-006
+def test_apply_patch_still_rejects_genuinely_incoherent_diff(repo):
+    """--recount tolerates a wrong header count, not wrong content --
+    a diff whose context lines don't match the file at all must still
+    be rejected."""
+    incoherent_diff = (
+        "--- a/widget.py\n"
+        "+++ b/widget.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " this line does not exist in the file\n"
+        "-neither does this one\n"
+        "+nor this one\n"
+    )
+    result = apply_patch(repo, incoherent_diff, allowed_paths=("widget.py",))
+    assert result.status == "error"
