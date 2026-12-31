@@ -1,0 +1,30 @@
+name: Controller Test
+
+on:
+  push:
+    paths:
+      - "controller/**"
+      - ".github/workflows/controller-test.yml"
+  pull_request:
+    paths:
+      - "controller/**"
+      - ".github/workflows/controller-test.yml"
+
+jobs:
+  test:
+    # macos-latest, not ubuntu-latest, deliberately: this package's M2.4
+    # sandboxing (sandbox-exec, RLIMIT_CPU) is macOS-specific and the
+    # corresponding tests are skipped (not failed) on any other platform.
+    # Running this job on Linux would mean those tests silently never
+    # execute anywhere in CI. See docs/llds/ctrl-sandbox.md.
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: controller
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest tests/ -q

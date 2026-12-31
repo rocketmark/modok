@@ -159,3 +159,71 @@ def test_crash_after_authorized_resumes_to_completed(tmp_path):
     ).fetchone()[0]
     conn.close()
     assert reauthorized == 1  # authorized exactly once, not re-run
+
+
+# ---------------------------------------------------------------------------
+# CTRL-ORCH-008 -- live-fetch failure isolation (resolves CTRL-GHAPI-008)
+# ---------------------------------------------------------------------------
+
+
+# @spec CTRL-ORCH-008
+def test_live_fetch_failure_does_not_abort_other_candidates(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1, ticket_id="1"), _entry(2, ticket_id="2")])
+
+    def flaky_fetch(run):
+        if run["ticket_id"] == "1":
+            raise RuntimeError("GitHub unreachable")
+        return _clean_live()
+
+    result = run_cycle(
+        "stagehand", _policy(), path=path, modok_call=lambda args: payload,
+        live_state_fetch=flaky_fetch,
+    )
+
+    assert len(result.errored) == 1
+    assert len(result.completed) == 1  # ticket 2 still processed normally
+
+
+# @spec CTRL-ORCH-008
+def test_live_fetch_failure_leaves_run_state_untouched(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1, ticket_id="1")])
+
+    def always_fails(run):
+        raise RuntimeError("GitHub unreachable")
+
+    result = run_cycle(
+        "stagehand", _policy(), path=path, modok_call=lambda args: payload,
+        live_state_fetch=always_fails,
+    )
+
+    run_id = result.errored[0]
+    assert get_run(run_id, path=path)["state"] == "RECEIVED"  # never touched
+
+
+# @spec CTRL-ORCH-008
+def test_live_fetch_failure_then_recovery_resumes_normally(tmp_path):
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1, ticket_id="1")])
+
+    calls = {"n": 0}
+
+    def fails_once_then_succeeds(run):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient failure")
+        return _clean_live()
+
+    result1 = run_cycle(
+        "stagehand", _policy(), path=path, modok_call=lambda args: payload,
+        live_state_fetch=fails_once_then_succeeds,
+    )
+    assert len(result1.errored) == 1
+
+    result2 = run_cycle(
+        "stagehand", _policy(), path=path, modok_call=lambda args: payload,
+        live_state_fetch=fails_once_then_succeeds,
+    )
+    assert len(result2.completed) == 1
+    assert result2.errored == []
