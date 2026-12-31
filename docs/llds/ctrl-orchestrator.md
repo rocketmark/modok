@@ -22,6 +22,7 @@ class CycleResult:
     completed: list[str]
     blocked: list[str]
     rejected: list[str]
+    errored: list[str]
     needs_reconciliation: bool
 ```
 
@@ -33,7 +34,18 @@ class CycleResult:
 
 This is the actual mechanism the crash/restart requirement depends on: `run_cycle` can be called repeatedly, at any point, after any crash, and it always drives every non-terminal run exactly one step closer to done, never re-doing a step already committed and never silently abandoning a run partway through.
 
-## Decisions & Alternatives
+## Live-fetch failure isolation (CTRL-ORCH-008, resolves CTRL-GHAPI-008)
+
+The first version of this module called `live_state_fetch(run)` with no `try/except` at all three call sites inside `_advance_run`. Once a real implementation of `live_state_fetch` existed (`docs/llds/ctrl-github-api.md`'s `fetch_live_issue_state`), this stopped being a hypothetical: a network error, an expired token, or a rate limit would raise straight out of `_advance_run`, propagate through `run_cycle`'s `for` loop, and abort processing of *every remaining candidate in that cycle* — not just the one whose fetch failed.
+
+Fixed by wrapping every `live_state_fetch` call in a small helper, `_fetch_live`, that catches any exception and re-raises it as `LiveFetchError`. `run_cycle` catches `LiveFetchError` specifically (not a bare `except Exception`, which would also swallow real bugs in `authorize`/`check_before_execution`/`transition` themselves) around each candidate's `_advance_run` call, adds that run's id to `CycleResult.errored`, and continues the loop. The failing run's state is untouched — it was never transitioned, so the next `run_cycle` call simply retries the same step, exactly the same resumption guarantee a crash already gets.
+
+| Decision | Chosen | Alternatives Considered | Rationale |
+|---|---|---|---|
+| Exception scope caught | A dedicated `LiveFetchError`, raised only around `live_state_fetch` calls | A bare `except Exception` around all of `_advance_run` | A bare catch would also hide a real bug in `authorize`/`transition`/`check_before_execution` as if it were just a flaky network call — exactly the kind of masking that makes bugs hard to find later. |
+| Retry/backoff policy | None — the next `run_cycle` call is the retry, whenever the caller runs one | Immediate in-process retry with backoff | No caller yet runs `run_cycle` on a schedule in production (that's gated on issue #45's live acceptance test); building backoff logic against a calling pattern that doesn't exist yet would be guessing. |
+
+## Decisions & Alternatives (M1.4 original)
 
 | Decision | Chosen | Alternatives Considered | Rationale |
 |---|---|---|---|
@@ -43,5 +55,5 @@ This is the actual mechanism the crash/restart requirement depends on: `run_cycl
 
 ## References
 
-- `docs/llds/ctrl-candidate-events.md`, `docs/llds/ctrl-run-ledger.md`
+- `docs/llds/ctrl-candidate-events.md`, `docs/llds/ctrl-run-ledger.md`, `docs/llds/ctrl-github-api.md`
 - `docs/controller-high-level-design.md` § Pilot and rollout sequencing
