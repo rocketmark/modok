@@ -20,13 +20,24 @@ class ModokCliError(Exception):
 
 
 def call_modok_json(args: list[str], *, timeout: float = 30.0) -> dict:
-    """Run `modok <args> --json`, parse and return the JSON object.
+    """Run `modok <args>`, parse and return the JSON object.
+
+    `args` must already include whatever makes the target subcommand emit
+    JSON -- e.g. `--json` for `recall`/`events`, nothing at all for
+    `retrieve` (which has no such flag and always emits JSON; see
+    docs/llds/cli-json-contract.md). This module does not assume every
+    modok subcommand shares the same flag convention -- a prior version
+    unconditionally appended `--json`, which broke `retrieve` (a real,
+    previously undetected bug: "No such option: --json"), discovered via
+    M3.7's live measurement against the real stagehand project rather than
+    any mocked-subprocess test, since every existing test mocked
+    subprocess.run itself and never exercised the real command line.
 
     Raises ModokCliError on timeout, non-zero exit, malformed JSON, or a
     missing/unsupported schema_version -- never returns a value a caller
     could mistake for a successful, versioned result.
     """
-    command = ["modok", *args, "--json"]
+    command = ["modok", *args]
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:

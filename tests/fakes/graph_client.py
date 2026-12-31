@@ -104,6 +104,36 @@ class FakeGraphClient:
     async def query(self, cypher: str, params: dict[str, Any] | None = None) -> list[list[Any]]:
         params = params or {}
 
+        node_count_match = re.match(
+            r"MATCH \((\w+)\) WHERE \1\.project_slug = \$(\w+) "
+            r"RETURN \1\.node_type AS \w+, count\(\1\) AS \w+",
+            cypher,
+        )
+        if node_count_match:
+            # M3.7 metrics: node counts by type, scoped to one project.
+            var, param_name = node_count_match.groups()
+            project = params[param_name]
+            counts: dict[str, int] = {}
+            for props in self.nodes.values():
+                if props.get("project_slug") == project:
+                    counts[props.get("node_type")] = counts.get(props.get("node_type"), 0) + 1
+            return sorted(([t, c] for t, c in counts.items()), key=lambda row: row[0])
+
+        edge_count_match = re.match(
+            r"MATCH \((\w+)\)-\[(\w+)\]->\(\) WHERE \1\.project_slug = \$(\w+) "
+            r"RETURN type\(\2\) AS \w+, count\(\2\) AS \w+",
+            cypher,
+        )
+        if edge_count_match:
+            # M3.7 metrics: edge counts by type, scoped to sources in one project.
+            _src_var, _edge_var, param_name = edge_count_match.groups()
+            project = params[param_name]
+            counts: dict[str, int] = {}
+            for f, et, _t in self.edges:
+                if self.nodes.get(f, {}).get("project_slug") == project:
+                    counts[et] = counts.get(et, 0) + 1
+            return sorted(([t, c] for t, c in counts.items()), key=lambda row: row[0])
+
         if "RETURN DISTINCT" in cypher:
             # detect_deleted_docs: full project-scoped scan for a property.
             field_match = re.search(r"RETURN DISTINCT \w+\.(\w+)", cypher)

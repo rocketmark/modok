@@ -26,6 +26,23 @@ def test_returns_parsed_json_on_success():
     assert payload == {"schema_version": 1, "project": "stagehand"}
 
 
+# @spec CTRL-CLI-001
+def test_does_not_append_json_flag_unconditionally():
+    """Regression test: a prior version always appended --json, which broke
+    `modok retrieve` (no such flag -- it always emits JSON unconditionally,
+    per docs/llds/cli-json-contract.md). Callers must include --json
+    themselves when their target subcommand needs it."""
+    with patch(
+        "modok_controller.modok_cli.subprocess.run",
+        return_value=_completed(stdout='{"schema_version": 1}'),
+    ) as mock_run:
+        call_modok_json(["retrieve", "--project", "stagehand", "--ticket", "1"])
+
+    called_command = mock_run.call_args[0][0]
+    assert called_command == ["modok", "retrieve", "--project", "stagehand", "--ticket", "1"]
+    assert "--json" not in called_command
+
+
 # @spec CTRL-CLI-002
 def test_nonzero_exit_raises_modok_cli_error():
     with patch(

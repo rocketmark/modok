@@ -1613,3 +1613,72 @@ def test_retention_report_json_output(tmp_path):
     payload = json.loads(result.output)
     assert payload["count"] == 1
     assert payload["orphaned_doc_sections"][0]["doc_path"] == "d.md"
+
+
+# ---------------------------------------------------------------------------
+# SI-METRICS-003 — modok metrics
+# ---------------------------------------------------------------------------
+
+
+# @spec SI-METRICS-003
+def test_metrics_prints_counts_and_orphan_total(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+    from modok.ingestion.metrics import ProjectMetrics
+
+    config_path = write_config(tmp_path / "config.toml")
+    runner = CliRunner()
+    metrics = ProjectMetrics(
+        project_slug="stagehand",
+        node_counts_by_type={"Feature": 2},
+        edge_counts_by_type={"DESCRIBED_BY": 3},
+        total_nodes=2,
+        total_edges=3,
+        orphaned_doc_sections=1,
+    )
+
+    with patch("modok.cli.config.CONFIG_PATH", config_path):
+        with patch("modok.cli.commands.metrics.QuineClient") as mock_cls:
+            mock_cls.return_value.ping = AsyncMock(return_value=True)
+            with patch(
+                "modok.cli.commands.metrics.collect_project_metrics",
+                new=AsyncMock(return_value=metrics),
+            ):
+                result = runner.invoke(cli, ["metrics", "--project", "stagehand"])
+
+    assert result.exit_code == 0
+    assert "2" in result.output
+    assert "Feature" in result.output
+    assert "Orphaned DocSections: 1" in result.output
+
+
+# @spec SI-METRICS-003
+def test_metrics_json_output(tmp_path):
+    from click.testing import CliRunner
+    from modok.cli.main import cli
+    from modok.ingestion.metrics import ProjectMetrics
+
+    config_path = write_config(tmp_path / "config.toml")
+    runner = CliRunner()
+    metrics = ProjectMetrics(
+        project_slug="stagehand",
+        node_counts_by_type={"Feature": 2},
+        edge_counts_by_type={"DESCRIBED_BY": 3},
+        total_nodes=2,
+        total_edges=3,
+        orphaned_doc_sections=1,
+    )
+
+    with patch("modok.cli.config.CONFIG_PATH", config_path):
+        with patch("modok.cli.commands.metrics.QuineClient") as mock_cls:
+            mock_cls.return_value.ping = AsyncMock(return_value=True)
+            with patch(
+                "modok.cli.commands.metrics.collect_project_metrics",
+                new=AsyncMock(return_value=metrics),
+            ):
+                result = runner.invoke(cli, ["metrics", "--project", "stagehand", "--json"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["total_nodes"] == 2
+    assert payload["orphaned_doc_sections"] == 1

@@ -12,7 +12,7 @@ LLD: `docs/llds/ctrl-modok-cli-boundary.md`
 
 ---
 
-- [x] **CTRL-CLI-001** [U]: `call_modok_json(args)` shall invoke `modok <args> --json` as a subprocess and return the parsed JSON object when the process exits `0` and stdout is well-formed JSON containing `schema_version == 1`.
+- [x] **CTRL-CLI-001** [U]: `call_modok_json(args)` shall invoke `modok <args>` as a subprocess, exactly as given (never appending `--json` or any other flag on the caller's behalf — different diagnostic-plane subcommands have different flag conventions; `recall`/`events` require an explicit `--json` to emit JSON, `retrieve` emits JSON unconditionally with no such flag, see `docs/llds/cli-json-contract.md`), and return the parsed JSON object when the process exits `0` and stdout is well-formed JSON containing `schema_version == 1`.
 - [x] **CTRL-CLI-002** [U]: When the subprocess exits non-zero, `call_modok_json` shall raise `ModokCliError` naming the exit code and stderr content, without returning any value.
 - [x] **CTRL-CLI-003** [U]: When stdout is not valid JSON, `call_modok_json` shall raise `ModokCliError` rather than propagating the underlying `JSONDecodeError` uncaught.
 - [x] **CTRL-CLI-004** [U]: When the parsed JSON object has no `schema_version` key, or a `schema_version` other than `1`, `call_modok_json` shall raise `ModokCliError` rather than returning the payload.

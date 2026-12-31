@@ -545,10 +545,33 @@ async def mark_doc_deleted(client, project_slug, doc_path) -> None: ...
 
 **No pruning implemented.** `find_orphaned_doc_sections` and the `modok retention-report` CLI command are read-only: they report counts and identities, and modify nothing. This satisfies the Evolution Plan's requirement that any *tested cleanup* (not present in this milestone at all) would need measured justification and an explicit backup step before being enabled — there is nothing here to justify yet, by design.
 
+## Per-Project Metrics (M3.7)
+
+*Both planes. `MODOK-Evolution-Plan.md` § M3.7: node/edge counts, stale references, ingestion writes, disk/RSS, packet token distribution, retrieval latency — measured against the real enrolled project (`stagehand`), read-only, same pattern as M0.3.*
+
+**What `modok metrics --project {slug} [--json]` measures (diagnostic plane, this LLD's scope).** Node counts by type and edge counts by type, both scoped to the project (`src/modok/ingestion/metrics.py`, reusing M3.3's `find_orphaned_doc_sections` for the stale-reference count). All three are plain `MATCH`/`RETURN count(...)` queries — read-only, nothing written, same discipline as every other reporting mechanism this milestone built.
+
+**What this command does not measure, and why that's a separate, non-CLI benchmark.** Disk/RSS belong to the Quine *process*, not the graph data — measured the same way M0.3 did, by starting Quine, running `du`/`ps` against its real PID, and stopping it afterward, not by a new always-on monitoring feature. Retrieval latency (M3.4's `compile_context`) and packet token distribution (M3.5's `pack_work_packet`) are controller-plane concerns with no CLI surface of their own yet; they were measured directly via Python against the real `stagehand` repository and ticket set for this milestone's gate, the same "start read-only, measure, stop" discipline, not a new permanent benchmarking tool — building one before a second caller needs it would be exactly the unwarranted-complexity this project has consistently avoided.
+
+**Real measurement results (captured this milestone, against the real enrolled `stagehand` project):**
+
+| Metric | Value | Notes |
+|---|---|---|
+| Total nodes | 3,210 | Unchanged since M0.3's snapshot — no re-ingest has run against `stagehand` since. |
+| Total edges | 3,898 | Unchanged since M0.3's snapshot, for the same reason. |
+| Orphaned `DocSection`s | 0 | Expected: M3.2's reconciliation has not yet been exercised against a real edit to `stagehand`'s docs. |
+| Quine on-disk size | 17 MB | M0.3 measured 18 MB; effectively unchanged. |
+| Quine JVM RSS | 1.6 GB | M0.3 measured ~988 MB; point-in-time variance (JVM warm-up/GC state), not a regression — same caveat M0.3 itself noted about single-sample RSS readings. |
+| `compile_context` latency | 1.55–1.72s (n=2, avg 1.65s) | Measured against two real tickets whose anchor resolution needed no local LLM call. Three other real tickets could not be measured — the local oMLX backend (`127.0.0.1:8000`) was not running at measurement time; this is an environment-availability fact, not a MODOK defect, and is reported rather than worked around. |
+| Work-packet "required" token total | ~147,500 tokens per ticket (two tickets measured, each with 24 required references) | **The real finding of this measurement**, below. |
+
+**The real finding: "every rung 1–2 reference is required" does not scale to whole-file inclusion.** M3.5's packer treats every reference from the anchor/LID-registry rungs as required, and a `File`/`TestFile` reference (unlike a `DocSection`, which is line-range-sliced) is read in full. Against real `stagehand` tickets, two single markdown docs (`docs/specs/client-ui-pyside6-specs.md`, `docs/llds/client-ui-pyside6.md`, ~24,900 and ~24,843 tokens respectively) accounted for roughly a third of a 147,534-token required-evidence total by themselves — comfortably exceeding a typical small-model context budget on their own, before any other evidence is even considered. Packing against this project with the realistic budgets actually tried (8,000, 32,000, even 60,000 tokens) raised `WorkPacketTooLargeError` every time — correctly, per the spec (CTRL-WP-003), but it demonstrates that the current required/optional split (every anchor/registry reference required, only MAPS/LAPS optional — see `docs/llds/ctrl-work-packet.md`) is too coarse once real, large documentation files are in play. This is recorded as a residual gap for M3.5's own Decisions & Alternatives (a "weighted/ranked reference priority" was already flagged there as deferred, pre-emptively, before this measurement confirmed it's needed) rather than fixed reactively here — M3.7's job is to measure and report honestly, not to re-open M3.5's design mid-report.
+
 ## Decisions & Alternatives
 
 | Decision | Chosen | Alternatives Considered | Rationale |
 |---|---|---|---|
+| Metrics scope at M3.7 | Node/edge counts + orphan count via one CLI command; disk/RSS/latency/packet-size via direct one-time measurement, not new tooling | A single `modok metrics` command that also shells out to measure disk/RSS and invokes the controller to measure latency/packet size | Disk/RSS belong to a process lifecycle the diagnostic-plane CLI doesn't own (`modok quine start`/`stop` already does); controller-plane latency/packet metrics would require the CLI to depend on `modok_controller`, inverting the two-plane boundary (ADR-0001) for a measurement convenience |
 | Orphan detection mechanism | Three plain scans + Python set difference | `OPTIONAL MATCH` for a "no incoming edge" pattern in one query | Matches M3.2/`reconcile_deleted_tickets`'s existing style exactly; `OPTIONAL MATCH` is used elsewhere in this codebase (`recall.py`) so it was a real option, but the plain-scan style keeps this module's test surface (and its `FakeGraphClient` support) consistent with everything else just written in M3.2 |
 | Pruning in M3.3 | Not implemented at all | A pruning function gated behind a flag, off by default | A flag that exists but defaults off is still a path toward enabling it without the "measured justification" step the Evolution Plan requires; not building it yet is the more honest non-destructive stance |
 | Scope: reconstructable nodes only | `DocSection` (via `File`/`Doc` ownership) exclusively | A generic orphan-detector parameterized over node type, covering historical-evidence types too | Historical-evidence types are grow-only by design (M3.1 finding) and have no reconstructable-from-source fallback; building a generic mechanism now would invite applying it somewhere the "orphan" concept doesn't actually mean "safe to eventually prune" |

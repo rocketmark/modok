@@ -136,6 +136,14 @@ See `docs/testing-standard.md` for full definitions.
 
 ---
 
+## Per-Project Metrics (M3.7)
+
+- [x] **SI-METRICS-001** [U]: `collect_project_metrics(client, project_slug)` shall return node counts and edge counts, each grouped by type, scoped to nodes/edges whose source node's `project_slug` matches the given project. It shall issue only `MATCH`/`RETURN` queries and shall not write to the graph.
+- [x] **SI-METRICS-002** [U]: `collect_project_metrics` shall include the project's orphaned-`DocSection` count (per SI-RETAIN-001) as part of its result.
+- [x] **SI-METRICS-003** [U]: `modok metrics --project {slug}` shall print total and per-type node/edge counts and the orphaned-`DocSection` count, and with `--json` shall emit the same data as structured JSON via the CLI's standard `json_out` envelope.
+
+---
+
 ## Registry Location
 
 - [x] **SI-REG-001** [U]: The system shall load feature, module, error, and doc type registries from `{repo_root}/registries/` in the project repo, not from `~/.modok/`.
