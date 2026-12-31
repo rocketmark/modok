@@ -655,7 +655,9 @@ async def test_described_by_present_for_registered_doc(tmp_path):
     path = tmp_path / "docs" / "llds" / "pi-agent.md"
     write_file(path, content)
 
-    client = AsyncMock()
+    from tests.fakes.graph_client import FakeGraphClient
+
+    client = FakeGraphClient()
     registry.has_feature = lambda s: True
     registry.has_module = lambda s: True
     registry.has_error = lambda s: True
@@ -667,8 +669,7 @@ async def test_described_by_present_for_registered_doc(tmp_path):
             path, registry=registry, client=client, project_slug="stagehand", repo_root=tmp_path
         )
 
-    edge_calls = [str(c) for c in client.write_edge_by_parts.call_args_list]
-    described_by = [c for c in edge_calls if "DESCRIBED_BY" in c]
+    described_by = [e for e in client.edges if e[1] == "DESCRIBED_BY"]
     assert len(described_by) >= 1
 
 

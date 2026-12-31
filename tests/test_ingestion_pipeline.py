@@ -14,6 +14,8 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from tests.fakes.graph_client import FakeGraphClient
+
 from modok.ingestion.confidence import confidence_band
 from modok.ingestion.discovery import (
     IGNORE_DIR_NAMES as IGNORE_PATTERNS,
@@ -507,14 +509,16 @@ More.
     registry.has_module.return_value = True
     registry.has_error.return_value = True
 
-    client = AsyncMock()
+    client = FakeGraphClient()
 
     await ingest_doc(
         path, registry=registry, client=client, project_slug="stagehand", repo_root=tmp_path
     )
 
-    edge_calls = [str(c) for c in client.write_edge_by_parts.call_args_list]
-    described_by = [c for c in edge_calls if "DESCRIBED_BY" in c]
+    from modok.quine.ids import idFrom
+
+    feature_id = idFrom("feature", "stagehand", "shtp-receiver")
+    described_by = [e for e in client.edges if e[0] == feature_id and e[1] == "DESCRIBED_BY"]
     assert len(described_by) == 2
 
 
@@ -777,10 +781,11 @@ def test_node_write_order_is_respected():
 
 # @spec SI-WRITE-002
 @pytest.mark.asyncio
-async def test_double_ingest_calls_upsert_not_create(tmp_path):
+async def test_double_ingest_same_addresses_produces_no_duplicate_state(tmp_path):
     from modok.ingestion.pipeline import ingest_doc
 
-    path = write_file(tmp_path / "doc.md", MINIMAL_FRONTMATTER)
+    content_v1 = MINIMAL_FRONTMATTER
+    path = write_file(tmp_path / "doc.md", content_v1)
 
     registry = MagicMock(spec=Registry)
     registry.has_feature.return_value = True
@@ -788,22 +793,26 @@ async def test_double_ingest_calls_upsert_not_create(tmp_path):
     registry.has_error.return_value = True
     registry.required_fields.return_value = ["feature", "modules", "source_files", "test_files"]
 
-    client = AsyncMock()
+    client = FakeGraphClient()
 
     with patch("modok.ingestion.parser.get_commit_sha", return_value="abc123"):
         await ingest_doc(
             path, registry=registry, client=client, project_slug="stagehand", repo_root=tmp_path
         )
-        first_upsert_count = client.upsert_node.call_count
-        client.upsert_node.reset_mock()
-        client.write_edge.reset_mock()
+        nodes_after_first = len(client.nodes)
+        edges_after_first = len(client.edges)
+
+        # Content changes (so SI-RECON-001's skip-unchanged path does not
+        # mask this check) but every heading/module/file address stays the
+        # same -- re-ingest must overwrite in place, never duplicate.
+        write_file(path, content_v1.replace("Some content here.", "Updated content here."))
 
         await ingest_doc(
             path, registry=registry, client=client, project_slug="stagehand", repo_root=tmp_path
         )
-        second_upsert_count = client.upsert_node.call_count
 
-    assert first_upsert_count == second_upsert_count
+    assert len(client.nodes) == nodes_after_first
+    assert len(client.edges) == edges_after_first
 
 
 # ---------------------------------------------------------------------------
@@ -813,25 +822,130 @@ async def test_double_ingest_calls_upsert_not_create(tmp_path):
 
 # @spec SI-WRITE-003
 @pytest.mark.asyncio
-async def test_re_ingest_same_doc_twice_does_not_error(tmp_path):
+async def test_re_ingest_replaces_node_properties(tmp_path):
     from modok.ingestion.pipeline import ingest_doc
+    from modok.quine.ids import idFrom
 
-    path = write_file(tmp_path / "doc.md", MINIMAL_FRONTMATTER)
+    content_v1 = MINIMAL_FRONTMATTER
+    path = write_file(tmp_path / "doc.md", content_v1)
 
     registry = MagicMock(spec=Registry)
     registry.has_feature.return_value = True
     registry.has_module.return_value = True
     registry.has_error.return_value = True
 
-    client = AsyncMock()
+    client = FakeGraphClient()
+    doc_file_id = idFrom("file", "stagehand", "doc.md")
 
-    # Two successive ingests of the same doc must not raise
     await ingest_doc(
         path, registry=registry, client=client, project_slug="stagehand", repo_root=tmp_path
     )
+    first_hash = client.nodes[doc_file_id]["content_hash"]
+
+    write_file(path, content_v1.replace("Some content here.", "Updated content here."))
     await ingest_doc(
         path, registry=registry, client=client, project_slug="stagehand", repo_root=tmp_path
     )
+    second_hash = client.nodes[doc_file_id]["content_hash"]
+
+    assert second_hash != first_hash
+
+
+# ---------------------------------------------------------------------------
+# SI-RECON-001..006 — run_ingestion-level: skip-unchanged, deleted-doc sweep
+# ---------------------------------------------------------------------------
+
+
+# @spec SI-RECON-001
+@pytest.mark.asyncio
+async def test_run_ingestion_twice_unchanged_produces_no_duplicates(tmp_path):
+    from modok.ingestion.discovery import DocRecord
+    from modok.ingestion.pipeline import run_ingestion
+
+    doc_path = write_file(tmp_path / "doc.md", "# T\n\n## Overview\n\nContent.\n")
+    rec = DocRecord(path=doc_path, doc_type="lld", feature="shtp", tier=2)
+
+    registry = MagicMock(spec=Registry)
+    client = FakeGraphClient()
+
+    with patch("modok.ingestion.discovery.discover_docs", return_value=([rec], [], 0)):
+        with patch("modok.ingestion.parser.get_commit_sha", return_value="abc123"):
+            await run_ingestion(tmp_path, registry=registry, client=client, project_slug="stagehand")
+            nodes_after_first = len(client.nodes)
+            edges_after_first = len(client.edges)
+
+            report2 = await run_ingestion(
+                tmp_path, registry=registry, client=client, project_slug="stagehand"
+            )
+
+    assert report2.docs_skipped_unchanged == 1
+    assert len(client.nodes) == nodes_after_first
+    assert len(client.edges) == edges_after_first
+
+
+# @spec SI-RECON-004, SI-RECON-005
+@pytest.mark.asyncio
+async def test_run_ingestion_detects_and_marks_deleted_doc(tmp_path):
+    from modok.ingestion.discovery import DocRecord
+    from modok.ingestion.pipeline import run_ingestion
+    from modok.quine.ids import idFrom
+
+    doc_path = write_file(tmp_path / "doc.md", "# T\n\n## Overview\n\nContent.\n")
+    rec = DocRecord(path=doc_path, doc_type="lld", feature="shtp", tier=2)
+
+    registry = MagicMock(spec=Registry)
+    client = FakeGraphClient()
+
+    with patch("modok.ingestion.discovery.discover_docs", return_value=([rec], [], 0)):
+        with patch("modok.ingestion.parser.get_commit_sha", return_value="abc123"):
+            await run_ingestion(tmp_path, registry=registry, client=client, project_slug="stagehand")
+
+        # Second run: the doc is no longer discovered (deleted/renamed away).
+        with patch("modok.ingestion.discovery.discover_docs", return_value=([], [], 0)):
+            report2 = await run_ingestion(
+                tmp_path, registry=registry, client=client, project_slug="stagehand"
+            )
+
+    file_id = idFrom("file", "stagehand", "doc.md")
+    feature_id = idFrom("feature", "stagehand", "shtp")
+    assert report2.docs_deleted == 1
+    assert client.nodes[file_id]["status"] == "deleted"  # node kept, not deleted
+    assert not any(e[0] == feature_id and e[1] == "DESCRIBED_BY" for e in client.edges)
+
+
+# @spec SI-RECON-006
+@pytest.mark.asyncio
+async def test_run_ingestion_deleted_doc_sweep_never_touches_source_file_node(tmp_path):
+    """A File node reached only via source_files (no DocSection.doc_path
+    evidence) must never be flagged by the deleted-doc sweep, even across a
+    run where the doc describing the same feature disappears."""
+    from modok.ingestion.discovery import DocRecord
+    from modok.ingestion.pipeline import run_ingestion
+    from modok.quine.ids import idFrom
+
+    doc_path = write_file(tmp_path / "doc.md", "# T\n\n## Overview\n\nContent.\n")
+    rec = DocRecord(
+        path=doc_path,
+        doc_type="lld",
+        feature="shtp",
+        tier=2,
+        modules=["shtp-mod"],
+        source_files=["agent/src/shtp.c"],
+    )
+
+    registry = MagicMock(spec=Registry)
+    registry.modules_covering_path = MagicMock(return_value=["shtp-mod"])
+    client = FakeGraphClient()
+
+    with patch("modok.ingestion.discovery.discover_docs", return_value=([rec], [], 0)):
+        with patch("modok.ingestion.parser.get_commit_sha", return_value="abc123"):
+            await run_ingestion(tmp_path, registry=registry, client=client, project_slug="stagehand")
+
+        with patch("modok.ingestion.discovery.discover_docs", return_value=([], [], 0)):
+            await run_ingestion(tmp_path, registry=registry, client=client, project_slug="stagehand")
+
+    source_file_id = idFrom("file", "stagehand", "agent/src/shtp.c")
+    assert client.nodes[source_file_id]["status"] == "active"
 
 
 # ---------------------------------------------------------------------------
@@ -1710,12 +1824,14 @@ Some content.
 More content.
 """
     path = write_file(tmp_path / "doc.md", content)
-    client = AsyncMock()
+    client = FakeGraphClient()
 
     await ingest_doc_unregistered(path, client=client, project_slug="stagehand")
 
-    edge_calls = [c.args for c in client.write_edge_by_parts.call_args_list]
-    has_section = [c for c in edge_calls if c[1] == "HAS_SECTION"]
+    from modok.quine.ids import idFrom
+
+    doc_id = idFrom("doc", "stagehand", str(path))
+    has_section = [e for e in client.edges if e[0] == doc_id and e[1] == "HAS_SECTION"]
     assert len(has_section) == 2  # Overview and Detail (H1 excluded per SI-HEAD-001)
 
 
@@ -1726,16 +1842,17 @@ async def test_has_section_edge_from_doc_to_doc_section(tmp_path):
 
     content = "## Only Section\n\nContent.\n"
     path = write_file(tmp_path / "doc.md", content)
-    client = AsyncMock()
+    client = FakeGraphClient()
 
     await ingest_doc_unregistered(path, client=client, project_slug="stagehand")
 
-    edge_calls = [c.args for c in client.write_edge_by_parts.call_args_list]
-    has_section = [c for c in edge_calls if c[1] == "HAS_SECTION"]
+    from modok.quine.ids import idFrom
+
+    doc_id = idFrom("doc", "stagehand", str(path))
+    section_id = idFrom("doc-section", "stagehand", str(path), "only-section")
+    has_section = [e for e in client.edges if e[0] == doc_id and e[1] == "HAS_SECTION"]
     assert len(has_section) == 1
-    from_parts, _, to_parts = has_section[0]
-    assert from_parts[0] == "doc"
-    assert to_parts[0] == "doc-section"
+    assert has_section[0][2] == section_id
 
 
 # @spec SI-UNREG-003
@@ -1745,12 +1862,11 @@ async def test_no_has_section_edges_when_unregistered_doc_has_no_headings(tmp_pa
 
     content = "No headings here, just prose.\n"
     path = write_file(tmp_path / "doc.md", content)
-    client = AsyncMock()
+    client = FakeGraphClient()
 
     await ingest_doc_unregistered(path, client=client, project_slug="stagehand")
 
-    edge_calls = [c.args for c in client.write_edge_by_parts.call_args_list]
-    assert not any(c[1] == "HAS_SECTION" for c in edge_calls)
+    assert not any(e[1] == "HAS_SECTION" for e in client.edges)
 
 
 # ---------------------------------------------------------------------------
