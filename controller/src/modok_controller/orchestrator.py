@@ -73,6 +73,7 @@ def _advance_run(
     *,
     run_executing_step_fn: Callable[..., StepResult] = _default_run_executing_step,
     run_verifying_step_fn: Callable[..., StepResult] = _default_run_verifying_step,
+    build_task_result_fn: Callable[..., object] = build_task_result,
     github_api_fn: Callable[[], GitHubPrApi] = HttpGitHubApi,
 ) -> None:
     """Drive a run forward from wherever it currently is -- never re-doing
@@ -166,7 +167,7 @@ def _advance_run(
     # stays at REVIEW_READY (not an error, not BLOCKED) until it flips --
     # the next cycle after it does picks this run up automatically.
     if state == "REVIEW_READY":
-        task_result = build_task_result(run)
+        task_result = build_task_result_fn(run)
         head_branch = f"modok-run/{run_id}"
         try:
             open_draft_pr(
@@ -210,6 +211,7 @@ def run_cycle(
     path: Path | None = None,
     run_executing_step_fn: Callable[..., StepResult] = _default_run_executing_step,
     run_verifying_step_fn: Callable[..., StepResult] = _default_run_verifying_step,
+    build_task_result_fn: Callable[..., object] = build_task_result,
     github_api_fn: Callable[[], GitHubPrApi] = HttpGitHubApi,
 ) -> CycleResult:
     # @spec CTRL-ORCH-001
@@ -244,6 +246,7 @@ def run_cycle(
                 path,
                 run_executing_step_fn=run_executing_step_fn,
                 run_verifying_step_fn=run_verifying_step_fn,
+                build_task_result_fn=build_task_result_fn,
                 github_api_fn=github_api_fn,
             )
         except LiveFetchError:
