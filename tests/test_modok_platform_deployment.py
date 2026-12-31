@@ -1,7 +1,12 @@
 """Tests for ops/modok-platform/ (M4D) -- the unified installer/lifecycle
 package. Shells out to the real bash scripts with fake external tools on
-PATH (brew/pipx/pg_isready/openssl/...) so these run fast and without any
+PATH (brew/docker/pg_isready/openssl/...) so these run fast and without any
 real service. Each test cites the EARS spec it verifies.
+
+LiteLLM runs containerized (ADR-0013) -- "docker" is faked the same way
+brew/pg_isready/curl are, never assumed absent just because it isn't
+explicitly stubbed in a given test (this real host may have a real Docker
+daemon running).
 
 See docs/specs/modok-platform-deployment.md.
 """
@@ -34,7 +39,7 @@ def _make_fake_bin(tmp_path: Path, scripts: dict[str, str]) -> Path:
 
 
 def _env_everything_absent(tmp_path: Path) -> dict:
-    """PATH with no brew/pipx/omlx present at all -- every component
+    """PATH with no brew/docker/omlx present at all -- every component
     discovers as absent except what we fake present below."""
     fakebin = _make_fake_bin(
         tmp_path,
@@ -42,10 +47,11 @@ def _env_everything_absent(tmp_path: Path) -> dict:
             "curl": "exit 1",  # nothing answers any health endpoint
             "pg_isready": "exit 1",
             "pgrep": "exit 1",
-            # Isolate from whatever pipx/litellm this real host actually has
-            # installed (e.g. after a real modok-platform install was run
-            # here) -- tests must not depend on the running machine's state.
-            "pipx": "exit 1",
+            # Isolate from whatever docker/litellm this real host actually
+            # has running (e.g. after a real modok-platform install was
+            # run here) -- tests must not depend on the running machine's
+            # state.
+            "docker": "exit 1",
         },
     )
     env = dict(os.environ)
@@ -139,13 +145,61 @@ def test_discover_postgres_classified_external_without_modok_marker(tmp_path):
     assert result.stdout.strip() == "healthy external"
 
 
+def _env_no_docker_anywhere_on_path(tmp_path: Path) -> dict:
+    """discover_docker treats a present-but-failing `docker` as "stopped",
+    not "absent" -- genuinely exercising "absent" requires no `docker`
+    executable findable via PATH at all, which plain fakebin-prepended-to-
+    real-PATH can't guarantee on a host that has real Docker installed
+    (this one does). Restrict PATH to the base system dirs instead, which
+    never contain Homebrew-installed docker/brew/pg_isready."""
+    fakebin = _make_fake_bin(tmp_path, {})
+    env = dict(os.environ)
+    env["PATH"] = f"{fakebin}:/bin:/usr/bin"
+    env["MODOK_HOME"] = str(tmp_path / "dot-modok")
+    return env
+
+
+# @spec DEPLOY-PLATFORM-001 (ADR-0013: litellm's own dependency, not a litellm state)
+def test_discover_litellm_absent_when_docker_not_installed(tmp_path):
+    env = _env_no_docker_anywhere_on_path(tmp_path)
+    result = subprocess.run(
+        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'discover.sh'} && discover_litellm"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.strip() == "absent modok-managed"
+
+
 # @spec DEPLOY-PLATFORM-011
-def test_discover_litellm_version_mismatch_treated_as_absent(tmp_path):
+def test_discover_litellm_absent_when_container_missing(tmp_path):
+    fakebin = _make_fake_bin(
+        tmp_path,
+        {"docker": "if [[ \"$1\" == 'info' ]]; then exit 0; else exit 1; fi"},
+    )
+    env = dict(os.environ)
+    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
+    env["MODOK_HOME"] = str(tmp_path / "dot-modok")
+    result = subprocess.run(
+        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'discover.sh'} && discover_litellm"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.strip() == "absent modok-managed"
+
+
+# @spec DEPLOY-PLATFORM-011
+def test_discover_litellm_image_tag_mismatch_treated_as_absent(tmp_path):
     fakebin = _make_fake_bin(
         tmp_path,
         {
-            "pipx": "if [[ \"$1 $2\" == 'list --short' ]]; then echo 'litellm 1.112.7'; fi",
-            "curl": "exit 1",
+            "docker": (
+                "if [[ \"$1\" == 'info' ]]; then exit 0; "
+                "elif [[ \"$1 $2\" == 'inspect -f' && \"$3\" == *Config.Image* ]]; then "
+                "echo 'ghcr.io/berriai/litellm-database:v1.112.7'; "  # wrong/old tag
+                "else exit 1; fi"
+            ),
         },
     )
     env = dict(os.environ)
@@ -212,6 +266,30 @@ def test_lint_accepts_clean_rendered_config(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Config rendering reaches the host, not the container, for oMLX/Postgres
+# ---------------------------------------------------------------------------
+
+
+# @spec DEPLOY-PLATFORM-001 (ADR-0013: containerized LiteLLM needs host.docker.internal, not 127.0.0.1)
+def test_render_config_uses_host_docker_internal_when_asked(tmp_path):
+    out = tmp_path / "config.yaml"
+    result = subprocess.run(
+        [
+            "bash", "-c",
+            f"source {OPS_DIR / 'lib' / 'litellm_config.sh'} && render_litellm_config "
+            f"{out} http://host.docker.internal:10240/v1 Qwen3.8-27B-4bit mk123 "
+            f"postgresql://u:p@host.docker.internal:5432/db",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    text = out.read_text()
+    assert "host.docker.internal" in text
+    assert "127.0.0.1" not in text
+
+
+# ---------------------------------------------------------------------------
 # Dry run (--plan) makes no changes
 # ---------------------------------------------------------------------------
 
@@ -239,6 +317,7 @@ def test_stop_plan_reports_external_would_not_stop(tmp_path):
             "pg_isready": "exit 0",
             "curl": "exit 1",
             "pgrep": "exit 1",
+            "docker": "exit 1",
         },
     )
     env = dict(os.environ)
@@ -285,7 +364,7 @@ def test_start_is_permitted_for_stopped_externally_managed_postgres(tmp_path):
             "pg_isready": "exit 1",
             "curl": "exit 1",
             "pgrep": "exit 1",
-            "pipx": "exit 1",  # isolate from whatever pipx/litellm this real host actually has
+            "docker": "exit 1",  # isolate from whatever docker this real host actually has
         },
     )
     env = dict(os.environ)
@@ -307,7 +386,7 @@ def test_install_real_run_does_not_fail_on_fresh_modok_home(tmp_path):
             "pg_isready": "exit 1",
             "pgrep": "exit 1",
             "curl": "exit 1",
-            "pipx": "exit 0",
+            "docker": "exit 1",  # Docker unavailable: credentials/config still provisioned
             "createuser": "exit 0",
             "createdb": "exit 0",
         },
@@ -321,79 +400,53 @@ def test_install_real_run_does_not_fail_on_fresh_modok_home(tmp_path):
     assert result.returncode == 0, result.stderr
     assert (Path(env["MODOK_HOME"]) / "litellm" / "master.key").exists()
     assert (Path(env["MODOK_HOME"]) / "litellm" / "config.yaml").exists()
+    assert "Docker is not installed/running" in result.stdout
 
 
-# @spec DEPLOY-PLATFORM-016 (regression: start must have a plist to load)
-def test_install_renders_launchd_plist_so_start_has_something_to_load(tmp_path, monkeypatch):
+# @spec DEPLOY-PLATFORM-001 (ADR-0013: pulls the pinned image when docker is healthy)
+def test_install_pulls_pinned_image_when_docker_is_healthy(tmp_path):
+    pulled = tmp_path / "pulled"
     fakebin = _make_fake_bin(
         tmp_path,
         {
-            "brew": "exit 0",
+            "brew": "if [[ \"$1\" == 'install' ]]; then exit 0; elif [[ \"$1\" == 'services' ]]; then exit 0; else exit 1; fi",
             "pg_isready": "exit 1",
             "pgrep": "exit 1",
             "curl": "exit 1",
-            "pipx": "exit 0",
             "createuser": "exit 0",
             "createdb": "exit 0",
+            "docker": (
+                "if [[ \"$1\" == 'info' ]]; then exit 0; "
+                f"elif [[ \"$1\" == 'pull' ]]; then touch {pulled}; "
+                "elif [[ \"$1 $2\" == 'inspect -f' ]]; then exit 1; "
+                "else exit 1; fi"
+            ),
         },
     )
     env = dict(os.environ)
     env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
     env["MODOK_HOME"] = str(tmp_path / "dot-modok")
-    fake_home = tmp_path / "fake-home"
-    fake_home.mkdir()
-    env["HOME"] = str(fake_home)
 
     result = _run(["install"], env)
 
     assert result.returncode == 0, result.stderr
-    plist = fake_home / "Library" / "LaunchAgents" / "io.modok.litellm.plist"
-    assert plist.exists()
-    text = plist.read_text()
-    assert "io.modok.litellm" in text
-    # Real finding (M4D laptop verification): launchd gives a minimal PATH,
-    # breaking LiteLLM's own internal calls to its venv's prisma-client-py
-    # console script unless the venv's bin dir is explicitly on PATH here.
-    assert "<key>PATH</key>" in text
-    # Real finding: launchd agents don't inherit HOME/USER the way an
-    # interactive shell does, and Prisma's query-engine binary lookup is
-    # HOME-relative -- an already-generated client "disappears" without it.
-    assert "<key>HOME</key>" in text
-    assert str(fake_home) in text
+    assert pulled.exists()
 
 
-# @spec DEPLOY-PLATFORM-016 (regression: resolve the pipx shim, not its symlink's own dir)
-def test_render_plist_resolves_pipx_shim_to_real_venv_bin(tmp_path):
-    # Real pipx layout: ~/.local/bin/litellm is a symlink into the venv's
-    # own bin/ dir, which is where sibling console scripts (prisma-client-py)
-    # actually live -- using the shim's own directory was a real bug found
-    # on the laptop verification run.
-    real_venv_bin = tmp_path / "venvs" / "litellm" / "bin"
-    real_venv_bin.mkdir(parents=True)
-    (real_venv_bin / "litellm").write_text("#!/usr/bin/env bash\necho fake\n")
-    (real_venv_bin / "litellm").chmod(0o755)
-    shim_dir = tmp_path / "local-bin"
-    shim_dir.mkdir()
-    (shim_dir / "litellm").symlink_to(real_venv_bin / "litellm")
-
-    fakebin = _make_fake_bin(tmp_path, {})
-    env = dict(os.environ)
-    env["PATH"] = f"{shim_dir}:{fakebin}:{env.get('PATH', '')}"
-    env["MODOK_HOME"] = str(tmp_path / "dot-modok")
-    env["HOME"] = str(tmp_path / "fake-home")
-    (tmp_path / "fake-home").mkdir()
-
+# @spec DEPLOY-PLATFORM-001 (regression: macOS's bundled /bin/bash 3.2 can't parse this script at all)
+def test_installer_reexecs_under_capable_bash_when_invoked_with_old_bash(tmp_path):
+    # Simulate /bin/bash (3.2) being the only bash found via a direct
+    # invocation -- `bash modok-platform ...` with that specific old
+    # interpreter -- and confirm the script re-execs itself under a
+    # capable one (found by absolute path, not PATH) rather than failing
+    # with a bash-3.2 parse error partway through.
+    env = _env_no_docker_anywhere_on_path(tmp_path)
     result = subprocess.run(
-        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'litellm_config.sh'} && render_litellm_plist"],
-        env=env,
-        capture_output=True,
-        text=True,
+        ["/bin/bash", str(INSTALLER), "health"], env=env, capture_output=True, text=True, timeout=30
     )
     assert result.returncode == 0, result.stderr
-    plist_path = Path(result.stdout.strip())
-    text = plist_path.read_text()
-    assert str(real_venv_bin) in text
-    assert str(shim_dir) not in text
+    assert "unexpected EOF" not in result.stderr
+    assert "docker is not installed" in result.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -408,3 +461,11 @@ def test_health_reports_ownership_for_every_component(tmp_path):
     assert result.returncode == 0
     for name in ("modok", "controller", "quine", "omlx", "postgres", "litellm"):
         assert name in result.stdout
+
+
+# @spec DEPLOY-PLATFORM-007 (ADR-0013: Docker's own state is surfaced as a litellm dependency note)
+def test_health_notes_when_docker_is_not_available(tmp_path):
+    env = _env_no_docker_anywhere_on_path(tmp_path)
+    result = _run(["health"], env)
+    assert result.returncode == 0
+    assert "docker is not installed" in result.stdout

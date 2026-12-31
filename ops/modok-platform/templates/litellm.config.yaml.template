@@ -8,7 +8,7 @@ model_list:
     litellm_params:
       model: openai/__OMLX_MODEL__
       api_base: __OMLX_ENDPOINT__
-      api_key: "not-needed"
+      api_key: "__OMLX_API_KEY__"
 
 general_settings:
   master_key: __MASTER_KEY__

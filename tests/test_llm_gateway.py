@@ -2689,6 +2689,20 @@ async def test_check_litellm_budget_available_raises_when_no_spend_data_even_wit
             await _check_litellm_budget_available("http://127.0.0.1:4000", "sk-scoped", 5.0)
 
 
+# @spec LLM-LITELLM-002 (regression: admin API lives at the server root, not under /v1)
+@pytest.mark.asyncio
+async def test_check_litellm_budget_available_strips_v1_suffix_from_endpoint():
+    from modok.llm.gateway import _check_litellm_budget_available
+
+    client = _mock_async_client(None)
+    client.get = AsyncMock(return_value=_fake_response(200, {"info": {"spend": 0.0}}))
+    with patch("modok.llm.gateway.httpx.AsyncClient", return_value=client):
+        await _check_litellm_budget_available("http://127.0.0.1:4000/v1", "sk-scoped", 5.0)
+
+    called_url = client.get.call_args.args[0]
+    assert called_url == "http://127.0.0.1:4000/key/info"
+
+
 # @spec LLM-LITELLM-002
 @pytest.mark.asyncio
 async def test_check_litellm_budget_available_passes_with_confirmed_spend_data():

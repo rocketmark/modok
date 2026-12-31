@@ -7,15 +7,34 @@
 # Never install something present, never restart something healthy, never
 # touch a component this installer doesn't own.
 
+# Real finding (M4D laptop verification): macOS ships an ancient bash 3.2
+# at /bin/bash (frozen there for licensing reasons since 2006) which this
+# script's syntax can't parse at all -- a cryptic "unexpected EOF" error,
+# not a clean failure. `#!/usr/bin/env bash` resolves to that exact binary
+# whenever Homebrew's bin isn't first on PATH (a minimal shell, a cron/
+# launchd environment, ...), so this is re-checked at runtime rather than
+# assumed fixed by the shebang alone. Re-exec under a capable bash if
+# found; fail with a clear message, not a parse error, if not.
+if [[ -z "${BASH_VERSINFO:-}" || "${BASH_VERSINFO[0]}" -lt 4 ]]; then
+  for candidate in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+    if [[ -x "$candidate" ]]; then
+      exec "$candidate" "$0" "$@"
+    fi
+  done
+  echo "modok-platform requires bash >= 4 (found: ${BASH_VERSION:-unknown}, likely macOS's bundled /bin/bash 3.2)." >&2
+  echo "Install a current bash (e.g. 'brew install bash') and ensure it's on PATH, or run this script with it directly." >&2
+  exit 1
+fi
+
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-# shellcheck source=lib/discover.sh
+# shellcheck source=ops/modok-platform/lib/discover.sh
 source "$SCRIPT_DIR/lib/discover.sh"
-# shellcheck source=lib/credentials.sh
+# shellcheck source=ops/modok-platform/lib/credentials.sh
 source "$SCRIPT_DIR/lib/credentials.sh"
-# shellcheck source=lib/litellm_config.sh
+# shellcheck source=ops/modok-platform/lib/litellm_config.sh
 source "$SCRIPT_DIR/lib/litellm_config.sh"
 
 LITELLM_DIR="$MODOK_HOME/litellm"
@@ -45,6 +64,7 @@ print_discovery() {
 
 cmd_health() {
   print_discovery
+  litellm_docker_dependency_note
   echo
   echo "budget check (two-stage, DEPLOY-PLATFORM-010 context): see docs/adr/0012 --"
   echo "a healthy LiteLLM process above is NOT itself proof budget enforcement works;"
@@ -150,33 +170,81 @@ cmd_install() {
     createdb -O litellm_modok "$PG_DB_NAME"
   fi
   log_step "postgres-role-db"
+  # ADR-0013: LiteLLM always runs containerized now. From inside the
+  # container, 127.0.0.1 means the container itself -- host.docker.internal
+  # is Docker Desktop for Mac's own DNS name for reaching the host, where
+  # Postgres and oMLX actually listen.
   local pg_pass database_url
   pg_pass="$(cat "$PG_PASS_FILE")"
-  database_url="postgresql://litellm_modok:${pg_pass}@127.0.0.1:5432/${PG_DB_NAME}"
+  database_url="postgresql://litellm_modok:${pg_pass}@host.docker.internal:5432/${PG_DB_NAME}"
 
-  read -r litellm_state _ <<<"$(discover_litellm | awk '{print $1, $2}')"
-  if [[ "$litellm_state" == "absent" ]]; then
-    pipx install "litellm[proxy,extra_proxy]==${LITELLM_PINNED_VERSION}" >/dev/null 2>&1 || true
-    log_step "litellm-install"
-  else
-    echo "litellm: $litellm_state -- left alone"
-  fi
-
+  # Credential/config provisioning needs no docker daemon -- only the
+  # image pull and the eventual container do. Provisioning them
+  # regardless means 'start' has everything it needs the moment Docker
+  # becomes available, even if install ran before it was.
   ensure_master_key
   log_step "litellm-master-key"
+
+  # Discover the real, already-configured oMLX endpoint/model/key from
+  # MODOK's own ~/.modok/config.toml rather than guessing a default --
+  # a guessed port (10240) was wrong on this laptop (the real oMLX server
+  # listens on 8000), a real finding from M4D verification. Falls back to
+  # MODOK_OMLX_* env var overrides, then a last-resort guess, only when
+  # config.toml doesn't exist yet (a genuinely fresh install).
+  local omlx_endpoint omlx_model omlx_api_key
+  omlx_endpoint="${MODOK_OMLX_ENDPOINT:-}"
+  omlx_model="${MODOK_OMLX_MODEL:-}"
+  omlx_api_key="${MODOK_OMLX_API_KEY:-}"
+  if [[ -z "$omlx_endpoint" && -f "$MODOK_HOME/config.toml" ]]; then
+    local discovered
+    discovered="$(python3 - "$MODOK_HOME/config.toml" <<'PYEOF'
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    cfg = tomllib.load(f)
+candidates = [
+    b for b in cfg.get("llm", {}).get("backends", [])
+    if b.get("protocol") == "openai" and b.get("accounting") != "litellm"
+]
+# Prefer the entry tagged for the worker role (M4.2's deterministic
+# routing target) over whichever happens to be listed first.
+candidates.sort(key=lambda b: 0 if b.get("role") == "worker" else 1)
+if candidates:
+    b = candidates[0]
+    host_port = b.get("endpoint", "").replace("127.0.0.1", "host.docker.internal").replace("localhost", "host.docker.internal")
+    print(f"{host_port}\t{b.get('model', '')}\t{b.get('api_key', '')}")
+PYEOF
+)"
+    if [[ -n "$discovered" ]]; then
+      IFS=$'\t' read -r omlx_endpoint omlx_model_discovered omlx_api_key <<<"$discovered"
+      [[ -z "$omlx_model" ]] && omlx_model="$omlx_model_discovered"
+    fi
+  fi
+  omlx_endpoint="${omlx_endpoint:-http://host.docker.internal:8000/v1}"
+  omlx_model="${omlx_model:-Qwen3.8-27B-4bit}"
 
   mkdir -p "$LITELLM_DIR"
   render_litellm_config \
     "$LITELLM_DIR/config.yaml" \
-    "${MODOK_OMLX_ENDPOINT:-http://127.0.0.1:10240/v1}" \
-    "${MODOK_OMLX_MODEL:-Qwen3.8-27B-4bit}" \
+    "$omlx_endpoint" \
+    "$omlx_model" \
     "$(cat "$(master_key_path)")" \
-    "$database_url"
+    "$database_url" \
+    "$omlx_api_key"
   lint_litellm_config "$LITELLM_DIR/config.yaml"
   log_step "litellm-config"
 
-  render_litellm_plist >/dev/null
-  log_step "litellm-plist"
+  local docker_state; docker_state="$(discover_docker)"
+  if [[ "$docker_state" != "healthy" ]]; then
+    echo "litellm: Docker is not installed/running -- credentials/config are ready; image pull deferred until Docker is available (see docs/adr/0013). Run 'brew install --cask docker', launch it once, then re-run install or start."
+  else
+    read -r litellm_state _ <<<"$(discover_litellm | awk '{print $1, $2}')"
+    if [[ "$litellm_state" == "absent" ]]; then
+      docker pull "${LITELLM_IMAGE}@${LITELLM_PINNED_DIGEST}" >/dev/null
+      log_step "litellm-pull"
+    else
+      echo "litellm: $litellm_state -- left alone"
+    fi
+  fi
 
   echo "install complete. Run 'modok-platform start' to start MODOK-managed components that aren't running."
 }
@@ -202,16 +270,31 @@ cmd_start() {
   if [[ "$pg_state" != "healthy" ]]; then
     brew services start "$POSTGRES_FORMULA" >/dev/null
   fi
-  read -r litellm_state _ <<<"$(discover_litellm | awk '{print $1, $2}')"
-  if [[ "$litellm_state" == "stopped" ]]; then
-    lint_litellm_config "$LITELLM_DIR/config.yaml"
-    local plist="$HOME/Library/LaunchAgents/io.modok.litellm.plist"
-    if [[ -f "$plist" ]]; then
-      launchctl load "$plist" 2>/dev/null || true
+  local docker_state; docker_state="$(discover_docker)"
+  if [[ "$docker_state" != "healthy" ]]; then
+    echo "litellm: Docker is not installed/running -- cannot start (see docs/adr/0013)"
+  else
+    read -r litellm_state _ <<<"$(discover_litellm | awk '{print $1, $2}')"
+    if [[ "$litellm_state" == "stopped" ]]; then
+      # Container exists (right image tag) but isn't running -- start it,
+      # don't recreate it.
+      lint_litellm_config "$LITELLM_DIR/config.yaml"
+      docker start "$LITELLM_CONTAINER_NAME" >/dev/null
+    elif [[ "$litellm_state" == "absent" ]]; then
+      # No container yet at the pinned image -- create and run it.
+      lint_litellm_config "$LITELLM_DIR/config.yaml"
+      docker rm -f "$LITELLM_CONTAINER_NAME" >/dev/null 2>&1 || true
+      docker run -d --name "$LITELLM_CONTAINER_NAME" \
+        -p "127.0.0.1:${LITELLM_PORT}:4000" \
+        -v "$LITELLM_DIR/config.yaml:/app/config.yaml:ro" \
+        "${LITELLM_IMAGE}@${LITELLM_PINNED_DIGEST}" \
+        --config /app/config.yaml --port 4000 >/dev/null
     fi
-    sleep 1
-    if ! curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$LITELLM_PORT/health/liveliness" 2>/dev/null; then
-      ensure_scoped_key "http://127.0.0.1:$LITELLM_PORT" || true
+    if [[ "$litellm_state" != "healthy" ]]; then
+      sleep 2
+      if ! curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$LITELLM_PORT/health/liveliness" 2>/dev/null; then
+        ensure_scoped_key "http://127.0.0.1:$LITELLM_PORT" || true
+      fi
     fi
   fi
   echo "start complete."
@@ -231,7 +314,7 @@ cmd_stop() {
   fi
   read -r litellm_state _ <<<"$(discover_litellm | awk '{print $1, $2}')"
   if [[ "$litellm_state" == "healthy" ]]; then
-    launchctl unload "$HOME/Library/LaunchAgents/io.modok.litellm.plist" 2>/dev/null || true
+    docker stop "$LITELLM_CONTAINER_NAME" >/dev/null 2>&1 || true
   fi
   read -r pg_state pg_owner <<<"$(discover_postgres | awk '{print $1, $2}')"
   if [[ "$pg_state" == "healthy" && "$pg_owner" == "modok-managed" ]]; then
@@ -256,8 +339,10 @@ cmd_upgrade() {
   fi
   read -r litellm_state litellm_owner <<<"$(discover_litellm | awk '{print $1, $2}')"
   if [[ "$litellm_owner" == "modok-managed" && "$litellm_state" == "absent" ]]; then
-    pipx install --force "litellm[proxy,extra_proxy]==${LITELLM_PINNED_VERSION}" >/dev/null 2>&1 || true
-    echo "litellm: reinstalled at pinned version"
+    if [[ "$(discover_docker)" == "healthy" ]]; then
+      docker pull "${LITELLM_IMAGE}@${LITELLM_PINNED_DIGEST}" >/dev/null
+      echo "litellm: pulled pinned image ${LITELLM_IMAGE}:${LITELLM_PINNED_VERSION}"
+    fi
   fi
   echo "upgrade complete."
 }
@@ -323,10 +408,9 @@ cmd_rollback() {
   fi
   tac "$STEP_LOG" 2>/dev/null || tail -r "$STEP_LOG" 2>/dev/null | while read -r step; do
     case "$step" in
-      litellm-plist) rm -f "$HOME/Library/LaunchAgents/io.modok.litellm.plist" ;;
       litellm-config) rm -f "$LITELLM_DIR/config.yaml" ;;
       litellm-master-key) : ;;  # credentials are never destroyed by rollback
-      litellm-install) pipx uninstall litellm >/dev/null 2>&1 || true ;;
+      litellm-pull) docker rmi "${LITELLM_IMAGE}@${LITELLM_PINNED_DIGEST}" >/dev/null 2>&1 || true ;;
       postgres-role-db) dropdb "$PG_DB_NAME" >/dev/null 2>&1 || true; dropuser litellm_modok >/dev/null 2>&1 || true ;;
       postgres-install) brew services stop "$POSTGRES_FORMULA" >/dev/null 2>&1 || true ;;
       postgres-start) brew services stop "$POSTGRES_FORMULA" >/dev/null 2>&1 || true ;;

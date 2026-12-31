@@ -33,6 +33,18 @@ ensure_scoped_key() {
   fi
   local master_key
   master_key="$(cat "$MASTER_KEY_FILE")"
+
+  # Real finding (M4D laptop verification): /key/generate accepts a
+  # team_id that doesn't exist yet without complaint, but the resulting
+  # key then fails every subsequent self-authenticated call ("Team
+  # doesn't exist in db") -- the team must actually be created first.
+  # /team/new is itself idempotent-by-id on LiteLLM's side; still guard
+  # with || true since a second install run will find it already exists.
+  curl -fsS -X POST "$endpoint/team/new" \
+    -H "Authorization: Bearer $master_key" \
+    -H "Content-Type: application/json" \
+    -d '{"team_id": "modok", "team_alias": "modok"}' >/dev/null 2>&1 || true
+
   local response
   if ! response="$(curl -fsS -X POST "$endpoint/key/generate" \
     -H "Authorization: Bearer $master_key" \

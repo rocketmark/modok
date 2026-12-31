@@ -487,6 +487,18 @@ def _check_local_admission_ceiling(cfg: dict) -> None:
     _cloud_admission_calls_made += 1
 
 
+def _litellm_admin_base(endpoint: str) -> str:
+    """LiteLLM's admin/management API (/key/info, /team/new, ...) lives at
+    the server root, not under the OpenAI-compatible /v1 completions path
+    backend entries configure as `endpoint` -- confirmed by a real 404
+    during M4D laptop verification (the budget check was silently hitting
+    `.../v1/key/info`, which doesn't exist, instead of `.../key/info`)."""
+    base = endpoint.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")]
+    return base
+
+
 async def _check_litellm_budget_available(endpoint: str, api_key: str, timeout: float) -> None:
     """Queries LiteLLM's own key-level spend-check endpoint for real
     accounting data. A /health response alone is explicitly not accepted
@@ -497,7 +509,7 @@ async def _check_litellm_budget_available(endpoint: str, api_key: str, timeout: 
         headers["Authorization"] = f"Bearer {api_key}"
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(f"{endpoint.rstrip('/')}/key/info", headers=headers)
+            resp = await client.get(f"{_litellm_admin_base(endpoint)}/key/info", headers=headers)
     except (httpx.TimeoutException, httpx.RequestError) as exc:
         raise LLMBudgetUnavailableError(
             f"LiteLLM budget/accounting check unreachable: {exc}"
