@@ -155,9 +155,13 @@ def test_real_model_gate_end_to_end(widget_repo, tmp_path, monkeypatch):
     real_build_task_result = functools.partial(build_task_result, worktree_handle_for_fn=handle_for)
 
     try:
-        for _ in range(3):  # RECEIVED already past; AUTHORIZED->...->COMPLETED should need at most one real call
+        # Enough calls to either reach COMPLETED in one real pass, or
+        # exhaust MAX_REPAIR_ATTEMPTS worth of RETRY_WAIT<->EXECUTING
+        # cycles if every attempt fails (e.g. the worker call itself
+        # fails -- see the skip check below).
+        for _ in range(10):
             state = get_run(run_id, path=db_path)["state"]
-            if state == "COMPLETED":
+            if state in ("COMPLETED", "FAILED", "BLOCKED"):
                 break
             _advance_run(
                 run_id, policy, live_state, db_path,
@@ -168,6 +172,29 @@ def test_real_model_gate_end_to_end(widget_repo, tmp_path, monkeypatch):
             )
 
         final = get_run(run_id, path=db_path)
+
+        # run_executing_step's one "the worker call itself never
+        # succeeded" failure mode is always prefixed exactly this way
+        # (see execution.py) -- e.g. the modok CLI isn't installed at
+        # all, as in a CI environment that only installs controller/.
+        # Every other failure means the worker genuinely ran, so a real
+        # environment is in place and a non-COMPLETED result there is a
+        # real failure, not a skip. The specific reason lands in
+        # run_transitions (fail_run's own blocked_reason is a fixed,
+        # generic string, not the underlying StepResult.reason).
+        import sqlite3
+
+        conn = sqlite3.connect(str(db_path))
+        reasons = [
+            r[0]
+            for r in conn.execute(
+                "SELECT reason FROM run_transitions WHERE run_id = ? AND reason IS NOT NULL", (run_id,)
+            ).fetchall()
+        ]
+        conn.close()
+        if final["state"] in ("FAILED", "BLOCKED") and any("worker call failed" in r for r in reasons):
+            pytest.skip(f"worker backend unreachable: {next(r for r in reasons if 'worker call failed' in r)}")
+
         assert final["state"] == "COMPLETED", f"got {final['state']}: {final.get('blocked_reason')}"
         assert len(fake_github_api.created) == 1
         assert fake_github_api.created[0]["draft"] is True

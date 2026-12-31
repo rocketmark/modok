@@ -120,7 +120,16 @@ def run_executing_step(
     else:
         handle = create_worktree_fn(repo_path, packet.pinned_commit, run_id, path=db_path)
 
-    invocation = invoke_worker_fn(packet)
+    try:
+        invocation = invoke_worker_fn(packet)
+    except Exception as exc:
+        # The worker call itself failed (unreachable backend, modok CLI
+        # not installed/runnable, timeout, ...) -- an infrastructure
+        # failure, not a model response to validate. Bounded retry, same
+        # as an invalid model response, rather than letting this
+        # propagate uncaught through _advance_run/run_cycle.
+        return StepResult(outcome="retry", reason=f"worker call failed: {exc}")
+
     try:
         proposal: PatchProposal = parse_patch_proposal(invocation.raw_content, packet=packet)
     except PatchProposalError as exc:

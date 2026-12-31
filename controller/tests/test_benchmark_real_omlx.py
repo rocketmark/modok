@@ -28,17 +28,21 @@ import pytest
 from modok_controller.benchmark import run_benchmark
 from modok_controller.worker_adapter import WORKER_BACKEND_NAME
 
-_UNREACHABLE_MARKERS = ("not reachable", "connection", "timed out", "No such [[llm.backends]]")
-
-
 def test_real_acceptance_at_smallest_context_size():
     report = run_benchmark((2_000,), backend_name=WORKER_BACKEND_NAME)
     result = report.results[0]
 
-    if not result.passed and result.failure_reason and any(
-        marker.lower() in result.failure_reason.lower() for marker in _UNREACHABLE_MARKERS
-    ):
-        pytest.skip(f"backend {WORKER_BACKEND_NAME!r} not reachable: {result.failure_reason}")
+    # _run_one_context_size's one "we never actually reached the worker"
+    # failure mode is always prefixed exactly this way (see
+    # benchmark.py) -- everything else means the worker genuinely ran and
+    # produced output, so a real environment (modok installed, oMLX
+    # reachable) is in place and a non-pass there is a real failure, not
+    # a skip. This is deliberately a prefix check, not a fuzzy keyword
+    # match against arbitrary error text (e.g. "No such file or
+    # directory: 'modok'" when the modok CLI isn't installed at all, as
+    # in a CI environment that only installs controller/).
+    if not result.passed and (result.failure_reason or "").startswith("worker call failed:"):
+        pytest.skip(f"backend {WORKER_BACKEND_NAME!r} unreachable: {result.failure_reason}")
 
     assert result.passed, result.failure_reason
     assert result.generation_tokens_per_second is not None

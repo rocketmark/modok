@@ -228,3 +228,28 @@ def test_run_verifying_step_retries_when_tests_fail():
     )
     assert result.outcome == "retry"
     assert "AssertionError" in result.reason
+
+
+# @spec CTRL-EXEC-009
+def test_run_executing_step_retries_when_worker_call_itself_raises():
+    """The worker call can fail before producing any response at all
+    (unreachable backend, modok CLI not installed/runnable, timeout) --
+    this must be a bounded retry, like an invalid response, never an
+    uncaught exception propagating through _advance_run/run_cycle."""
+    ref = ContextReference(kind="code", path="widget.py", status="resolved", excerpt="x")
+
+    def raising_invoke_worker(packet):
+        raise FileNotFoundError("[Errno 2] No such file or directory: 'modok'")
+
+    result = run_executing_step(
+        _run(),
+        Path("/repo"),
+        compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
+        invoke_worker_fn=raising_invoke_worker,
+        worktree_exists_fn=lambda run_id: False,
+        create_worktree_fn=lambda *a, **k: _handle(),
+        save_work_packet_fn=lambda *a, **k: None,
+    )
+
+    assert result.outcome == "retry"
+    assert "worker call failed" in result.reason
