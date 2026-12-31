@@ -263,6 +263,8 @@ The LLM interface is an abstract boundary with local-first defaults. A local mod
 
 No LLM SDK is a hard dependency. For local calls, the gateway uses Ollama's native `/api/chat` endpoint directly (which supports `think: false` and `format: json` natively). For remote calls, the OpenAI-compatible `/v1/chat/completions` endpoint is used.
 
+**M4D**: LiteLLM (free, self-hosted) is an optional backend behind this same abstraction — just another `protocol="openai"` entry pointed at LiteLLM's own OpenAI-compatible endpoint, used when unified accounting across backends is wanted. Direct oMLX operation remains available as a separate, explicitly configured standalone backend; nothing switches between the two automatically. See `docs/adr/0012-litellm-optional-gateway-and-postgres-accounting.md`.
+
 ### 3. Explicit metadata is truth; LLM output is a proposal, validated before it's trusted
 
 The ingestion pipeline is mechanical wherever possible: facts are written to Quine when they are explicitly declared in validated source metadata (frontmatter, MODOK blocks, registry entries), or when they are derived by direct token/keyword matching against registry entries that already exist as graph nodes (e.g., `CustomerIssue` anchor linking). Where mechanical matching finds nothing — free-form ticket text with no exact keyword hit — LLM output may be persisted, but only after the same validation gate applied everywhere else: the proposed value must already exist both as a registry entry and as a node in the graph. LLM output is never license to invent a new node or edge target. This prevents hallucinated relationships from accumulating in the graph while still letting genuinely paraphrased tickets get anchored automatically.

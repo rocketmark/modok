@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from modok.llm.errors import (
+    LLMBudgetUnavailableError,
     LLMConfigError,
     LLMGatewayError,
     LLMResponseError,
@@ -15,6 +16,7 @@ from modok.llm.errors import (
 )
 from modok.llm.models import (
     CompletionUsage,
+    CorrelationIds,
     KnownIssueSummary,
     MetadataProposal,
     SimilarityProposal,
@@ -58,9 +60,16 @@ def _resolve_api_key(cfg: dict, key_field: str = "remote_api_key") -> str:
 
 
 def _resolve_backends(cfg: dict) -> list[dict]:
-    """Return an ordered list of backend dicts with keys: endpoint, model, api_key, native_ollama.
+    """Return an ordered list of backend dicts with keys: endpoint, model, api_key, native_ollama,
+    accounting, cloud_capable.
 
     Supports both new-style [[llm.backends]] list and legacy flat local_*/remote_* keys.
+
+    M4D (LLM-LITELLM-001): raises LLMConfigError, at load time, when `mode="auto"` (the
+    default) is combined with more than one backend where at least one carries
+    `accounting="litellm"` -- an auto-escalating list must never be able to include a
+    LiteLLM-accounted route next to anything else. A single-entry list is never
+    ambiguous (nothing to escalate to), matching LLM-BACK-005's existing precedent.
     """
     backends_raw: list[dict] = cfg.get("backends", [])
     if backends_raw:
@@ -75,7 +84,20 @@ def _resolve_backends(cfg: dict) -> list[dict]:
                 "model": b.get("model", "llama3.2"),
                 "api_key": api_key,
                 "native_ollama": (protocol == "ollama"),
+                "accounting": b.get("accounting"),
+                "cloud_capable": bool(b.get("cloud_capable", False)),
             })
+
+        mode = cfg.get("mode", "auto")
+        if mode == "auto" and len(result) > 1 and any(
+            b["accounting"] == "litellm" for b in result
+        ):
+            raise LLMConfigError(
+                "mode=\"auto\" may not be combined with more than one backend when any "
+                "backend has accounting=\"litellm\" -- a LiteLLM-accounted route must be "
+                "the sole entry in its list (mode=\"first\"), never part of an "
+                "auto-escalating list. See docs/adr/0012."
+            )
         return result
 
     # Legacy flat keys → synthesize list
@@ -86,6 +108,8 @@ def _resolve_backends(cfg: dict) -> list[dict]:
         "model": cfg.get("local_model", "llama3.2"),
         "api_key": "",
         "native_ollama": True,
+        "accounting": None,
+        "cloud_capable": False,
     }]
     remote_ep = cfg.get("remote_endpoint", "")
     remote_mod = cfg.get("remote_model", "")
@@ -102,6 +126,8 @@ def _resolve_backends(cfg: dict) -> list[dict]:
             "model": remote_mod,
             "api_key": api_key,
             "native_ollama": False,
+            "accounting": None,
+            "cloud_capable": False,
         })
     return result
 
@@ -425,6 +451,73 @@ async def _dispatch_async(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# M4D: LiteLLM accounting -- fail-closed budget check and local admission
+# ceiling. A passing /health response is deliberately NOT accepted as proof
+# budget enforcement works (docs/adr/0012); this queries LiteLLM's own
+# key-level spend-check endpoint for real accounting data instead.
+# ---------------------------------------------------------------------------
+
+# A small, local, MODOK-owned ceiling on cloud-capable calls -- corroborating
+# evidence alongside LiteLLM's own accounting, never delegated to it. Reset
+# is a process-lifetime concern the controller owns; this module just
+# enforces whatever count it's been told about.
+_cloud_admission_calls_made = 0
+
+
+def _check_local_admission_ceiling(cfg: dict) -> None:
+    """Raises LLMBudgetUnavailableError when MODOK's own conservative
+    admission ceiling for cloud-capable calls is exhausted, independent of
+    whatever LiteLLM itself reports. `cloud_admission_ceiling` is unset
+    (None) by default, meaning "no cloud-capable backend is configured to
+    need this check" -- callers only reach here for cloud_capable=True
+    backends, and a missing ceiling for one of those is itself fail-closed
+    (CTRL-PROP-018), not an unlimited allowance."""
+    global _cloud_admission_calls_made
+    ceiling = cfg.get("cloud_admission_ceiling")
+    if ceiling is None:
+        raise LLMBudgetUnavailableError(
+            "cloud_admission_ceiling is not configured; refusing a cloud-capable "
+            "call rather than assuming an unlimited allowance"
+        )
+    if _cloud_admission_calls_made >= int(ceiling):
+        raise LLMBudgetUnavailableError(
+            f"MODOK's own cloud_admission_ceiling ({ceiling}) is exhausted for this process"
+        )
+    _cloud_admission_calls_made += 1
+
+
+async def _check_litellm_budget_available(endpoint: str, api_key: str, timeout: float) -> None:
+    """Queries LiteLLM's own key-level spend-check endpoint for real
+    accounting data. A /health response alone is explicitly not accepted
+    here -- it proves only that the proxy process answers HTTP, not that
+    its Postgres-backed spend tracking is live (docs/adr/0012)."""
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(f"{endpoint.rstrip('/')}/key/info", headers=headers)
+    except (httpx.TimeoutException, httpx.RequestError) as exc:
+        raise LLMBudgetUnavailableError(
+            f"LiteLLM budget/accounting check unreachable: {exc}"
+        ) from exc
+
+    if resp.status_code != 200:
+        raise LLMBudgetUnavailableError(
+            f"LiteLLM budget/accounting check returned {resp.status_code}"
+        )
+    try:
+        data = resp.json()
+        info = data.get("info", data)
+        if "spend" not in info:
+            raise KeyError("spend")
+    except (json.JSONDecodeError, KeyError, AttributeError) as exc:
+        raise LLMBudgetUnavailableError(
+            "LiteLLM budget/accounting check returned no confirmable spend data"
+        ) from exc
+
+
 async def _worker_chat_completion(
     messages: list[dict],
     endpoint: str,
@@ -434,6 +527,7 @@ async def _worker_chat_completion(
     max_tokens: int | None = None,
     enable_thinking: bool | None = None,
     temperature: float | None = None,
+    metadata: dict | None = None,
 ) -> tuple[str, dict, str | None, str | None]:
     """Returns (content, usage_dict, finish_reason, reasoning_content).
 
@@ -452,6 +546,8 @@ async def _worker_chat_completion(
         body["enable_thinking"] = enable_thinking
     if temperature is not None:
         body["temperature"] = temperature
+    if metadata is not None:
+        body["metadata"] = metadata
 
     async with httpx.AsyncClient(timeout=timeout) as client:
         try:
@@ -500,6 +596,7 @@ async def _worker_call_with_retry(
     max_tokens: int | None = None,
     enable_thinking: bool | None = None,
     temperature: float | None = None,
+    metadata: dict | None = None,
 ) -> tuple[str, dict, str | None, str | None]:
     """Same retry shape as _call_with_retry: retry network/5xx failures up
     to max_retries with a flat 1s delay; never retry a 4xx."""
@@ -515,6 +612,7 @@ async def _worker_call_with_retry(
                 max_tokens=max_tokens,
                 enable_thinking=enable_thinking,
                 temperature=temperature,
+                metadata=metadata,
             )
         except (asyncio.TimeoutError, LLMUnavailableError) as exc:
             last_exc = exc
@@ -529,16 +627,18 @@ async def complete(
     messages: list[dict],
     *,
     backend_name: str,
+    correlation: CorrelationIds | None = None,
     max_tokens: int | None = None,
     enable_thinking: bool | None = None,
     temperature: float | None = None,
     timeout: float | None = None,
     max_retries: int | None = None,
 ) -> WorkerCompletionResult:
-    """Worker-adapter completion (M4.1). `backend_name` must match a
-    configured [[llm.backends]] entry's `name` field exactly (deterministic
-    routing, M4.2 -- never "local"/"remote"/"auto", which select by list
-    position for the diagnostic-plane call path above, not by name).
+    """Worker-adapter completion (M4.1; M4D adds `correlation` + fail-closed
+    accounting). `backend_name` must match a configured [[llm.backends]]
+    entry's `name` field exactly (deterministic routing, M4.2 -- never
+    "local"/"remote"/"auto", which select by list position for the
+    diagnostic-plane call path above, not by name).
 
     Does no schema validation and no JSON parsing of the response content
     -- returns it verbatim in WorkerCompletionResult.content. The caller
@@ -551,6 +651,27 @@ async def complete(
     resolved_timeout = timeout if timeout is not None else _get_timeout(cfg, "timeout_complete")
     resolved_retries = max_retries if max_retries is not None else int(cfg.get("max_retries", 2))
 
+    # M4D (LLM-LITELLM-002/003/004, CTRL-PROP-018): fail closed before ever
+    # making the call, not after. A LiteLLM-accounted backend's budget must
+    # be positively confirmed (never inferred from a healthy /health
+    # response); a cloud-capable backend additionally requires MODOK's own
+    # local admission ceiling to permit it, independent of LiteLLM's state.
+    metadata: dict | None = None
+    if backend["accounting"] == "litellm":
+        await _check_litellm_budget_available(
+            endpoint=backend["endpoint"], api_key=backend["api_key"], timeout=resolved_timeout
+        )
+        if correlation is not None:
+            metadata = {
+                "project_slug": correlation.project_slug,
+                "ticket_id": correlation.ticket_id,
+                "run_id": correlation.run_id,
+                "retry_count": correlation.retry_count,
+                "request_id": correlation.request_id,
+            }
+    if backend["cloud_capable"]:
+        _check_local_admission_ceiling(cfg)
+
     content, usage_raw, finish_reason, reasoning_content = await _worker_call_with_retry(
         messages=messages,
         endpoint=backend["endpoint"],
@@ -561,6 +682,7 @@ async def complete(
         max_tokens=max_tokens,
         enable_thinking=enable_thinking,
         temperature=temperature,
+        metadata=metadata,
     )
 
     usage = CompletionUsage(

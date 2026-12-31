@@ -125,6 +125,23 @@ Each milestone is a separate reviewable increment. The identifiers below are pro
 
 **This is the first genuinely useful MVP. Stop here and trial it before building an agent swarm.**
 
+### M4D — Managed Deployment and Inference Infrastructure
+
+**Goal:** Add LiteLLM (free, self-hosted) as an optional unified inference gateway with PostgreSQL accounting, and a repeatable installer for the whole platform — without touching M4's gateway/worker contracts, without letting anything auto-substitute models or escalate to cloud, and without starting M5.
+
+- [ ] M4D.1 Pin a specific, security-reviewed LiteLLM version; verify which accounting/budget capabilities the free self-hosted (MIT) edition actually provides at that version, not assumed generically. Verify the PostgreSQL version against current advisories too.
+- [ ] M4D.2 Add LiteLLM as an optional `[[llm.backends]]` entry (OpenAI-compatible), with direct oMLX operation preserved as a separate, explicitly configured standalone mode. No automatic switching between them.
+- [ ] M4D.3 Enforce no-substitution at two layers: MODOK's own gateway config rejects `mode="auto"` combined with a LiteLLM-accounted entry at load time; LiteLLM's own config carries no fallback or duplicated-route blocks, linted before start.
+- [ ] M4D.4 Provision LiteLLM credentials as two tiers — a master key used only to bootstrap, and a scoped virtual key (restricted to the single approved route and budget) that MODOK's gateway actually uses.
+- [ ] M4D.5 Stand up PostgreSQL as LiteLLM's own accounting store, separate from Quine and the controller's SQLite run ledger. Correlate every inference request with `project_slug`, `ticket_id`, `run_id`, `retry_count`, and a per-call `request_id`. Disable persistent prompt/response logging by default and verify this against the actual stored data, not only the config flag.
+- [ ] M4D.6 Enforce explicit budgets. Treat a passing gateway health check as insufficient proof of working budget enforcement; verify accounting reachability directly and layer MODOK's own conservative admission ceiling on top, independent of the gateway's self-reported state. Fail closed whenever either cannot be confirmed.
+- [ ] M4D.7 Build one unified, idempotent installer covering the full platform — MODOK, the controller, Quine, oMLX, PostgreSQL, and LiteLLM. Discover each component's actual state (present+healthy / present+stopped / absent) before acting; never reinstall, restart, or upgrade something already healthy; distinguish MODOK-managed from externally-managed services and never touch the latter via `stop`/`upgrade`. Provide install/start/stop/health/upgrade/backup/restore/rollback commands and a `--plan` dry-run mode. Local-only network defaults.
+- [ ] M4D.8 Demonstrate the gate end to end on dev hardware, then prepare (without necessarily executing) the equivalent Mac-mini runbook, explicitly distinguishing the two.
+
+**Gate:** The installer is proven repeatable (a second run is a no-op); the existing M4 test suite remains green; local inference succeeds through the LiteLLM backend with accounting persisted and correlated to real identifiers; message content is confirmed absent from the accounting store itself; a simulated gateway/accounting failure cannot result in an unauthorized cloud call; pre-existing Quine/oMLX deployments are provably untouched; `PRODUCTION_EXECUTION_ENABLED` stays `False` and issue #45 stays open.
+
+**Pure infrastructure milestone — no new model authority, no cloud spend enabled, no M5 work.**
+
 ### M5 — Cloud workers, task decomposition and escalation
 
 **Goal:** Let stronger models plan or solve tasks that exceed local capability, without making every task a cloud request.

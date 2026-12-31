@@ -163,3 +163,15 @@ See `docs/testing-standard.md` for full definitions.
 - [x] **LLM-CLI-001** [U]: `modok llm-complete --backend-name {name} --input-file {path}` shall read `{"messages": [...]}` from the given file and call `complete(messages, backend_name=name, ...)`, passing through `--max-tokens`/`--enable-thinking`/`--disable-thinking`/`--temperature`/`--timeout`/`--max-retries` when given.
 - [x] **LLM-CLI-002** [U]: On success, `modok llm-complete` shall print exactly one JSON object to stdout — `dataclasses.asdict(WorkerCompletionResult)` plus the standard `schema_version` envelope field — and exit `0`. It shall never require a `--json` flag; output is unconditionally JSON, the same convention as `modok retrieve` (`docs/llds/cli-json-contract.md`), since this command has no human-readable use.
 - [x] **LLM-CLI-003** [U]: On any failure (unreadable/malformed `--input-file`, missing/empty `messages`, or any `LLMGatewayError` from `complete`), `modok llm-complete` shall print nothing to stdout, print a message to stderr, and exit non-zero.
+
+---
+
+## LiteLLM Backend & Accounting Correlation (M4D)
+
+- [ ] **LLM-LITELLM-001** [U]: Config loading shall raise `LLMConfigError` when `mode="auto"` and at least one configured backend entry has `accounting="litellm"`, without making any network call. This check shall run at config-load time, not at call time.
+- [ ] **LLM-LITELLM-002** [U]: When `backend_name` resolves to an entry with `accounting="litellm"`, `complete()` shall perform a pre-call budget-availability check against LiteLLM's spend-check endpoint before sending the completion request. When that check does not return confirmable accounting data, `complete()` shall raise `LLMBudgetUnavailableError` and shall not send the completion request.
+- [ ] **LLM-LITELLM-003** [U]: A LiteLLM `/health` response of "healthy" shall NOT, by itself, satisfy LLM-LITELLM-002's budget check — the check shall query accounting/spend data specifically, and a mocked-healthy `/health` response paired with a mocked-unreachable spend endpoint shall still raise `LLMBudgetUnavailableError`.
+- [ ] **LLM-LITELLM-004** [U]: When the resolved backend is marked cloud-capable (not the local oMLX route) and MODOK's own local admission ceiling is exhausted, `complete()` shall raise `LLMBudgetUnavailableError` even when LiteLLM's own budget check passes.
+- [ ] **LLM-LITELLM-005** [U]: When `complete()` is called with a non-`None` `correlation` and the resolved backend has `accounting="litellm"`, the request body shall include a `metadata` field containing `project_slug`, `ticket_id`, `run_id`, `retry_count`, and `request_id` from `correlation`, verbatim.
+- [ ] **LLM-LITELLM-006** [U]: When the resolved backend does not have `accounting="litellm"` (e.g. direct oMLX), `complete()` shall never include a `metadata` field in the request body, regardless of whether `correlation` was passed.
+- [ ] **LLM-LITELLM-007** [U]: When `correlation` is `None`, `complete()` shall omit the `metadata` field regardless of backend.

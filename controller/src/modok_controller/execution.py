@@ -121,7 +121,10 @@ def run_executing_step(
         handle = create_worktree_fn(repo_path, packet.pinned_commit, run_id, path=db_path)
 
     try:
-        invocation = invoke_worker_fn(packet)
+        # M4D: retry_count is already on the run row (ADR-0012 correlation);
+        # threaded through so a LiteLLM-accounted backend's accounting can
+        # distinguish repeat attempts at the same run from one another.
+        invocation = invoke_worker_fn(packet, retry_count=run["retry_count"])
     except Exception as exc:
         # The worker call itself failed (unreachable backend, modok CLI
         # not installed/runnable, timeout, ...) -- an infrastructure

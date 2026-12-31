@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Parallel to docs/setup.md's existing io.modok.quine.plist pattern. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.modok.litellm</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PIPX_LITELLM_BIN__</string>
+    <string>--config</string>
+    <string>__LITELLM_CONFIG_PATH__</string>
+    <string>--port</string>
+    <string>__LITELLM_PORT__</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <!-- launchd gives a process a minimal PATH by default; LiteLLM's own
+       internal subprocess calls (e.g. to its venv's prisma-client-py
+       console script) need this venv's bin dir on PATH to find them --
+       confirmed by a real failure under launchd, not assumed. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__LITELLM_VENV_BIN__:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <!-- launchd agents do not inherit HOME/USER from the user's login
+         session the way an interactive shell does; Prisma's cached
+         query-engine binary lookup is HOME-relative
+         (~/.cache/prisma/...), so an unset HOME under launchd makes an
+         already-generated client look "missing" -- confirmed by a real
+         failure that an interactive run with the same PATH did not
+         reproduce, isolating HOME (not PATH) as the actual cause. -->
+    <key>HOME</key>
+    <string>__USER_HOME__</string>
+    <key>USER</key>
+    <string>__USER_NAME__</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>__MODOK_HOME__/litellm.log</string>
+  <key>StandardErrorPath</key>
+  <string>__MODOK_HOME__/litellm.log</string>
+</dict>
+</plist>

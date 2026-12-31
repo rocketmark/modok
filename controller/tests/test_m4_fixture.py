@@ -79,7 +79,13 @@ BROKEN_DIFF = (
 
 
 def _run_row(run_id, pinned_sha):
-    return {"run_id": run_id, "project_slug": "widget-project", "ticket_id": "9001", "pinned_content_hash": pinned_sha}
+    return {
+        "run_id": run_id,
+        "project_slug": "widget-project",
+        "ticket_id": "9001",
+        "pinned_content_hash": pinned_sha,
+        "retry_count": 0,
+    }
 
 
 def _compiled(pinned_sha):
@@ -123,7 +129,7 @@ def test_correct_patch_applies_and_passes_real_sandboxed_tests(widget_repo, tmp_
         run,
         widget_repo,
         compile_context_fn=lambda *a, **k: _compiled(sha),
-        invoke_worker_fn=lambda packet: _worker_response(sha, CORRECT_DIFF),
+        invoke_worker_fn=lambda packet, **_kw: _worker_response(sha, CORRECT_DIFF),
         worktree_exists_fn=lambda run_id: False,
         create_worktree_fn=create_fn,
         save_work_packet_fn=lambda *a, **k: None,
@@ -152,7 +158,7 @@ def test_broken_patch_applies_but_fails_real_tests_producing_retry_not_unverifie
         run,
         widget_repo,
         compile_context_fn=lambda *a, **k: _compiled(sha),
-        invoke_worker_fn=lambda packet: _worker_response(sha, BROKEN_DIFF),
+        invoke_worker_fn=lambda packet, **_kw: _worker_response(sha, BROKEN_DIFF),
         worktree_exists_fn=lambda run_id: False,
         create_worktree_fn=create_fn,
         save_work_packet_fn=lambda *a, **k: None,

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import uuid
 from pathlib import Path
 
 import click
@@ -20,6 +21,7 @@ import click
 from modok.cli.output import json_out
 from modok.llm.errors import LLMGatewayError
 from modok.llm.gateway import complete
+from modok.llm.models import CorrelationIds
 
 
 @click.command("llm-complete")
@@ -35,6 +37,10 @@ from modok.llm.gateway import complete
 @click.option("--temperature", type=float, default=None)
 @click.option("--timeout", "timeout_seconds", type=float, default=None)
 @click.option("--max-retries", type=int, default=None)
+@click.option("--project-slug", default=None, help="M4D: correlation identifier, LiteLLM-accounted backends only.")
+@click.option("--ticket-id", default=None, help="M4D: correlation identifier (the GitHub issue).")
+@click.option("--run-id", default=None, help="M4D: correlation identifier.")
+@click.option("--retry-count", type=int, default=None, help="M4D: correlation identifier (attempt number).")
 def llm_complete_cmd(
     backend_name: str,
     input_file: Path,
@@ -43,6 +49,10 @@ def llm_complete_cmd(
     temperature: float | None,
     timeout_seconds: float | None,
     max_retries: int | None,
+    project_slug: str | None,
+    ticket_id: str | None,
+    run_id: str | None,
+    retry_count: int | None,
 ) -> None:
     """Call a named local-model backend and print the result as JSON.
 
@@ -63,11 +73,25 @@ def llm_complete_cmd(
         click.echo("--input-file must contain a non-empty 'messages' list", err=True)
         raise SystemExit(1)
 
+    # M4D: correlation is only meaningful when the controller supplied its
+    # own identifiers; request_id is minted fresh here, one per invocation,
+    # regardless -- it's the finest-grained handle and has no other source.
+    correlation = None
+    if project_slug is not None and ticket_id is not None and run_id is not None:
+        correlation = CorrelationIds(
+            project_slug=project_slug,
+            ticket_id=ticket_id,
+            run_id=run_id,
+            retry_count=retry_count or 0,
+            request_id=str(uuid.uuid4()),
+        )
+
     try:
         result = asyncio.run(
             complete(
                 messages,
                 backend_name=backend_name,
+                correlation=correlation,
                 max_tokens=max_tokens,
                 enable_thinking=enable_thinking,
                 temperature=temperature,
