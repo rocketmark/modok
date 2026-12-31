@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -145,16 +146,38 @@ def test_discover_postgres_classified_external_without_modok_marker(tmp_path):
     assert result.stdout.strip() == "healthy external"
 
 
+_CORE_TOOLS = (
+    "bash", "curl", "grep", "sed", "awk", "cat", "mkdir", "chmod", "date",
+    "mktemp", "dirname", "basename", "id", "readlink", "python3", "tail",
+)
+
+
+def _minimal_real_path(tmp_path: Path) -> Path:
+    """A PATH containing only symlinks to a handpicked set of real tools
+    this script needs -- never a whole real directory. Directory-based
+    exclusion (e.g. "just use /bin:/usr/bin, that's never where Homebrew
+    puts things") is not portable: on Ubuntu CI runners `docker` lives at
+    /usr/bin/docker (apt-installed), so excluding Homebrew's dirs doesn't
+    exclude it there -- a real failure this found on GitHub Actions after
+    passing locally on macOS. Symlinking exactly the tools needed, by
+    name, is the only way to guarantee something NOT in that list (docker,
+    brew, pg_isready, pgrep) is never resolvable regardless of platform."""
+    minimal = tmp_path / "minimal-path"
+    minimal.mkdir(exist_ok=True)
+    for tool in _CORE_TOOLS:
+        real = shutil.which(tool)
+        if real and not (minimal / tool).exists():
+            (minimal / tool).symlink_to(real)
+    return minimal
+
+
 def _env_no_docker_anywhere_on_path(tmp_path: Path) -> dict:
     """discover_docker treats a present-but-failing `docker` as "stopped",
     not "absent" -- genuinely exercising "absent" requires no `docker`
-    executable findable via PATH at all, which plain fakebin-prepended-to-
-    real-PATH can't guarantee on a host that has real Docker installed
-    (this one does). Restrict PATH to the base system dirs instead, which
-    never contain Homebrew-installed docker/brew/pg_isready."""
-    fakebin = _make_fake_bin(tmp_path, {})
+    executable findable via PATH at all."""
+    minimal = _minimal_real_path(tmp_path)
     env = dict(os.environ)
-    env["PATH"] = f"{fakebin}:/bin:/usr/bin"
+    env["PATH"] = str(minimal)
     env["MODOK_HOME"] = str(tmp_path / "dot-modok")
     return env
 
