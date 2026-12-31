@@ -232,10 +232,10 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Property class:** Pointer-first / resource-bound invariant.
 - **Authority:** SPECIFIED — basis: `docs/adr/0007-pointer-first-execution-plane.md`, `docs/llds/ctrl-redaction.md`.
 - **Consequence if false:** A single large or secret-laden capability result could balloon the run ledger or leak a credential into durable state.
-- **Downstream dependencies:** Any future artifact-storage mechanism (not yet built — results currently live only in the caller's return value, not persisted to the run ledger; that wiring is M4+ scope).
-- **Priority:** Medium (the ledger doesn't persist these yet, so the current blast radius is limited to in-memory results — this property matters more once M4 actually stores them).
-- **Disposition:** Approved. **Evidence summary:** example-tested (`test_output_truncated_and_redacted`) against a real sandboxed subprocess, not a mocked result object.
-- **Residual gaps:** Gap: no durable storage of `CapabilityResult` exists yet, so "stays outside Quine" is trivially true by absence rather than tested against a real persistence path. Type: design missing. Disposition: resolve through LID/design once M4 or a later milestone actually persists results. Owner/revisit trigger: when artifact persistence is first built.
+- **Downstream dependencies:** `work_packet.save_work_packet` (M3.5) — the first real persistence path for bounded content outside Quine; a future artifact-storage mechanism for raw `CapabilityResult`s themselves remains unbuilt.
+- **Priority:** Medium.
+- **Disposition:** Approved. **Evidence summary:** example-tested (`test_output_truncated_and_redacted`) against a real sandboxed subprocess, not a mocked result object; the pointer-first persistence claim specifically is now also example-tested against a real SQLite write path (`test_save_raises_and_writes_nothing_when_over_byte_ceiling`, `controller/tests/test_work_packet.py`), not assumed from absence.
+- **Residual gaps:** Gap: `save_work_packet`'s bound is enforced on the serialized `WorkPacket` (objective, acceptance criteria, references, etc.), not on a raw `CapabilityResult` directly — no mechanism persists a bare `CapabilityResult` yet, so that narrower claim stays untested until something does. Type: design missing. Disposition: resolve through LID/design if a later milestone persists `CapabilityResult`s directly rather than only as packet references. Owner/revisit trigger: when that mechanism is first built.
 
 ## Residual note
 
