@@ -26,6 +26,13 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -e ".[dev]"
+      - name: ensure a modern bash is present
+        # macos-latest runners have Homebrew but don't pre-install the
+        # bash formula -- without this, modok-platform's own bash>=4
+        # guard (real finding: macOS's bundled /bin/bash is 3.2) has
+        # nothing to re-exec into here, same as on a fresh Mac mini that
+        # hasn't run this prerequisite yet.
+        run: brew list bash >/dev/null 2>&1 || brew install bash
       - name: shellcheck
         run: |
           brew list shellcheck >/dev/null 2>&1 || brew install shellcheck

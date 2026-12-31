@@ -7,6 +7,8 @@ Companion to [`docs/llds/modok-platform-deployment.md`](llds/modok-platform-depl
 
 All commands below are `ops/modok-platform/modok-platform <verb>`, run from the repo root.
 
+**Prerequisite:** a modern bash (>=4). macOS ships `/bin/bash` 3.2 (frozen there since 2006) and `#!/usr/bin/env bash` can resolve to it if Homebrew's bin isn't first on PATH — the installer detects this and re-execs under a capable bash if it can find one, but only if one exists on the machine at all. `brew install bash` once per machine before first use.
+
 ---
 
 ## 0. Before touching any machine
