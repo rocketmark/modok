@@ -1,4 +1,6 @@
-# MODOK Controller — Critical Invariants (MAPS Property Register, M0)
+# MODOK Controller — Critical Invariants (MAPS Property Register)
+
+*Originated at the M0 architectural review; extended during M1 (properties 001–010) and M2 (properties 011–017). Mutated in place as the controller plane grows — this is a living register, not a per-milestone snapshot.*
 
 ## Scope of this pass
 
@@ -140,6 +142,101 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Disposition:** Candidate. This is the one property that's partially checkable *today*, with zero new code: rerunning the existing 1317-test diagnostic-plane suite with the (not-yet-existent) controller simply absent trivially holds by construction right now. It becomes a real regression check once the controller exists and could theoretically be made to interfere (e.g. via the new event-journal writer added to `src/modok/` by ADR-0008).
 - **Evidence design:** A regression-suite re-run gate, triggered whenever controller-adjacent code touches `src/modok/` (the journal writer specifically) — required at M1.2a's LLD (the mechanism, "run the existing suite," already exists; what M1.2a's LLD must add is the trigger wiring).
 
+## M2 properties (added during M2 — Deterministic Capability Registry and Execution Sandbox)
+
+**Unlike the M1 properties above, every one of these is already Evidence summary: example-tested — not "required at the owning LLD," because M2's LLDs and code were written together with this register, not in advance of it.** Several were verified empirically against this machine *before* any implementation code was written at all (CTRL-PROP-013), specifically because the claim could not safely be assumed true from documentation alone.
+
+### CTRL-PROP-011: No command-injection surface anywhere in the capability layer
+
+- **Behavioral segment:** Capability contract (M2.1) and every capability built on it
+- **Claim:** No capability registered through `CapabilityRegistry`, or any function it calls, ever constructs a shell command string from caller-supplied input; every subprocess invocation uses an argv list with `shell=False` (the default), and `run_approved_command`'s caller-supplied `policy_name` is only ever used as a dict key, never concatenated into a command.
+- **Quantifiers:** For every registered capability, for every call.
+- **Property class:** Safety / injection-impossibility invariant.
+- **Authority:** SPECIFIED — basis: `docs/llds/ctrl-capability.md`, `docs/llds/ctrl-sandbox.md`.
+- **Consequence if false:** A capability call becomes a shell-injection vector the moment any upstream caller (eventually, M4's worker adapters) passes through less-trusted text.
+- **Downstream dependencies:** Every M2 capability; the entire premise of "capabilities, not arbitrary commands" from M2.1.
+- **Priority:** High.
+- **Disposition:** Approved. **Evidence summary:** example-tested — `test_unapproved_command_returns_error_without_subprocess` (an attacker-shaped `policy_name` resolves to an error, never a subprocess call) plus structural review (every `subprocess.run` call site in `read_only.py`/`sandbox.py` passes a list, never a formatted string).
+- **Residual gaps:** none currently identified.
+
+### CTRL-PROP-012: Path containment holds for every file-touching capability
+
+- **Behavioral segment:** `path_safety` (shared), `read_file` (M2.2), worktree manager (M2.3)
+- **Claim:** `read_file` and the worktree manager never read or write outside their declared base directory, even via a `..` segment or a symlink pointing outside.
+- **Quantifiers:** For every candidate path, including symlinked ones.
+- **Property class:** Safety / containment invariant.
+- **Authority:** SPECIFIED — basis: `docs/llds/ctrl-path-safety.md`.
+- **Consequence if false:** A capability reads or writes arbitrary filesystem locations outside the repository/worktree it was scoped to.
+- **Downstream dependencies:** `read_file`, `cleanup_worktree`.
+- **Priority:** High.
+- **Disposition:** Approved. **Evidence summary:** example-tested against a real symlink escape (`test_symlink_escape_raises`, `test_read_file_escape_raises`) and a forged `WorktreeHandle` pointing outside `worktrees_root` (`test_cleanup_rejects_path_outside_worktrees_root`) — not merely a `..`-string check.
+- **Residual gaps:** none currently identified.
+
+### CTRL-PROP-013: Network denial under the sandbox is real, not asserted
+
+- **Behavioral segment:** `sandbox.run_sandboxed` (M2.4)
+- **Claim:** A command run under `SandboxPolicy(deny_network=True)` cannot complete an outbound network connection that would otherwise succeed.
+- **Quantifiers:** For any outbound connection attempt, on macOS (the only implemented platform — see CTRL-PROP non-existent-elsewhere note below).
+- **Property class:** Safety / isolation invariant.
+- **Authority:** SPECIFIED — basis: `docs/llds/ctrl-sandbox.md`, empirically verified on this machine both before writing `sandbox.py` (manual `sandbox-exec` probing) and after (automated test).
+- **Consequence if false:** A sandboxed build/test script could exfiltrate data or fetch/execute remote content the controller never intended to permit.
+- **Downstream dependencies:** `run_approved_command`, and anything M4+ eventually runs through the sandbox.
+- **Priority:** High.
+- **Disposition:** Approved. **Evidence summary:** example-tested with a differential pair — `test_network_denied_blocks_real_connection` (fails under the sandbox) and `test_network_succeeds_when_not_denied_baseline` (the identical connection attempt succeeds unsandboxed on this same machine) — so the denial test cannot be a false positive from an unrelated network outage.
+- **Residual gaps:** Verified on this specific machine (Apple Silicon Mac mini, this macOS version) only; not verified on a different macOS version or hardware. Owner/revisit trigger: re-verify if the deployment machine ever changes.
+
+### CTRL-PROP-014: Sandboxed subprocesses never receive an unlisted environment variable
+
+- **Behavioral segment:** `sandbox.run_sandboxed` (M2.4)
+- **Claim:** A sandboxed command's environment contains only variables named in `ALLOWED_ENV_VARS`; any other variable set in the calling process's environment (in particular, any credential) is absent.
+- **Quantifiers:** For every environment variable in the calling process, for every sandboxed call.
+- **Property class:** Safety / secret non-passthrough invariant.
+- **Authority:** SPECIFIED — basis: `docs/llds/ctrl-sandbox.md` (allowlist, not denylist, chosen specifically so this holds for secrets that don't exist yet, not just known ones).
+- **Consequence if false:** A repository's own untrusted test/build script could read and exfiltrate the controller's own credentials (e.g. `MODOK_CONTROLLER_GITHUB_TOKEN`) simply by printing its environment.
+- **Downstream dependencies:** `run_approved_command`.
+- **Priority:** High.
+- **Disposition:** Approved. **Evidence summary:** example-tested — `test_env_allowlist_excludes_unlisted_secret` sets a real fake-secret env var in the test process and confirms it is absent from the sandboxed command's actual captured output (`env`), not merely absent from a mocked call's arguments.
+- **Residual gaps:** none currently identified.
+
+### CTRL-PROP-015: Worktree creation/removal never mutates the shared checkout
+
+- **Behavioral segment:** Worktree manager (M2.3)
+- **Claim:** `create_worktree`/`cleanup_worktree` never change the shared checkout's own working tree or index — its `git status --porcelain` output is identical before and after.
+- **Quantifiers:** For every worktree create/cleanup cycle.
+- **Property class:** Safety / isolation invariant.
+- **Authority:** SPECIFIED — basis: `docs/llds/ctrl-worktree.md`, verified manually against a real repository before any code was written, then re-verified by an automated test.
+- **Consequence if false:** Isolated execution isn't actually isolated — work in a "disposable" worktree could corrupt the real checkout the controller is supposed to never touch directly.
+- **Downstream dependencies:** Everything M4+ eventually executes inside a worktree.
+- **Priority:** High.
+- **Disposition:** Approved. **Evidence summary:** example-tested — `test_shared_checkout_status_unchanged_after_create` compares `git status --porcelain` byte-for-byte before and after, against a real repository.
+- **Residual gaps:** none currently identified.
+
+### CTRL-PROP-016: The capability registry is closed — no dynamic registration path exists
+
+- **Behavioral segment:** `capability.CapabilityRegistry` (M2.1)
+- **Claim:** The only way a name becomes callable through a `CapabilityRegistry` instance is an explicit `.register(spec, fn)` call made by code at import time (`register_into` in each capability module); there is no `eval`, no string-keyed dynamic import, and no path by which a name derived from issue text or model output could add itself to the registry.
+- **Quantifiers:** For every `CapabilityRegistry` instance, for its entire lifetime.
+- **Property class:** Safety / closed-system invariant.
+- **Authority:** SPECIFIED — basis: `docs/llds/ctrl-capability.md`.
+- **Consequence if false:** The entire "no arbitrary commands sourced from issues or model output" premise of M2.1 is false regardless of how careful any individual capability's own code is.
+- **Downstream dependencies:** Every capability in the system, present and future.
+- **Priority:** High.
+- **Disposition:** Approved. **Evidence summary:** example-tested (`test_registries_do_not_share_state`, `test_register_twice_raises`) plus structural review — grepping this codebase for `eval(`, `exec(`, or `importlib` in `capability.py` and every `capabilities/*.py` module finds none.
+- **Residual gaps:** none currently identified.
+
+### CTRL-PROP-017: Capability output artifacts stay outside Quine and bounded
+
+- **Behavioral segment:** `capability.CapabilityResult` (M2.1/M2.5), `sandbox.run_sandboxed`'s output handling (M2.4)
+- **Claim:** A `CapabilityResult`'s `stdout_excerpt`/`stderr_excerpt` are always truncated to a declared byte bound and redacted before being returned; nothing in the capability layer writes to Quine (extending CTRL-PROP-009's plane-independence claim specifically to M2's new code, not just M1's).
+- **Quantifiers:** For every `CapabilityResult` produced by a sandboxed call.
+- **Property class:** Pointer-first / resource-bound invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0007-pointer-first-execution-plane.md`, `docs/llds/ctrl-redaction.md`.
+- **Consequence if false:** A single large or secret-laden capability result could balloon the run ledger or leak a credential into durable state.
+- **Downstream dependencies:** Any future artifact-storage mechanism (not yet built — results currently live only in the caller's return value, not persisted to the run ledger; that wiring is M4+ scope).
+- **Priority:** Medium (the ledger doesn't persist these yet, so the current blast radius is limited to in-memory results — this property matters more once M4 actually stores them).
+- **Disposition:** Approved. **Evidence summary:** example-tested (`test_output_truncated_and_redacted`) against a real sandboxed subprocess, not a mocked result object.
+- **Residual gaps:** Gap: no durable storage of `CapabilityResult` exists yet, so "stays outside Quine" is trivially true by absence rather than tested against a real persistence path. Type: design missing. Disposition: resolve through LID/design once M4 or a later milestone actually persists results. Owner/revisit trigger: when artifact persistence is first built.
+
 ## Residual note
 
-These ten properties are the ones the PR review specifically asked to be identified (event durability, authorization — now three: actor/human-only, revocation, staleness — idempotency ×2, state transitions, resource isolation, external side-effect reconciliation, plus the cross-cutting isolation property tying back to ADR-0001). They are not claimed to be exhaustive — a fuller property-discovery pass belongs with each owning LLD once M1/M2 code exists, per standard MAPS/LID integration (MAPS runs "after a LID map or equivalent understanding exists"). Per the M0 review's third round: evidence design for every property above is required in its named owning LLD, before that milestone's code is written — this is ordinary tests-first LID sequencing applied to MAPS-identified invariants, not something deferred to M6 (which concerns only whether a formal LAPS proof is later built for any of these, a separate and higher bar).
+These ten properties from M0/M1, plus seven from M2, are the ones each review round specifically asked to be identified. They are not claimed to be exhaustive — a fuller property-discovery pass belongs with each owning LLD as further milestones add code, per standard MAPS/LID integration (MAPS runs "after a LID map or equivalent understanding exists"). The M1 properties were registered ahead of their code and required evidence design at each owning LLD; the M2 properties were registered alongside already-built, already-tested code, several (CTRL-PROP-013 specifically) verified empirically against this machine before implementation even began, precisely because the claim could not safely be assumed true from documentation or precedent alone. Evidence design for every property remains ordinary tests-first LID sequencing, not something deferred to M6 (which concerns only whether a formal LAPS proof is later built for any of these, a separate and higher bar).
