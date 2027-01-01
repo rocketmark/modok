@@ -142,6 +142,25 @@ Each milestone is a separate reviewable increment. The identifiers below are pro
 
 **Pure infrastructure milestone — no new model authority, no cloud spend enabled, no M5 work.**
 
+### M4D-R — Native Inference Gateway (Bifrost replaces LiteLLM)
+
+**Goal:** Replace LiteLLM + PostgreSQL + Docker (M4D) with [Bifrost](https://github.com/maximhq/bifrost) — a native macOS gateway binary with its own embedded SQLite accounting — for an entirely native deployment with minimum infrastructure overhead and maximum memory available for local inference. Preserve everything M4D demonstrated (gateway/worker contracts, correlation identifiers, fail-closed budget enforcement, no-substitution guarantees, non-persistence of message content); replace only the gateway infrastructure underneath. Tracked in #54.
+
+- [ ] M4D-R.1 Dependency preflight. **Done.** Pinned `transports/v2.10.0` (`core v1.22.0` per that tag's `go.mod`) — all 7 published Bifrost GHSAs fixed at versions at or below this pin; independent OSV.dev query returned no vulnerabilities for either module at these exact versions. Native `darwin/arm64` binary downloaded from `downloads.getmaxim.ai`, confirmed a real Mach-O arm64 executable, SHA-256 verified against the vendor-published checksum sidecar (the `npx` convenience wrapper does not verify this itself — inspected its `bin.js`). Free (Apache-2.0) edition confirmed, live, to include budgets/virtual keys/rate limits/`disable_content_logging`; Enterprise-only features (clustering, OIDC/SSO, Vault, in-VPC) are not needed here.
+- [ ] M4D-R.2 ADR superseding ADR-0012/ADR-0013: native Bifrost binary (no container), SQLite accounting (no Postgres), two-tier credential design (setup-token for bootstrap/admin only, scoped virtual key for MODOK's actual gateway calls).
+- [ ] M4D-R.3 LLM Gateway LLD/EARS update: Bifrost backend path, budget check against Bifrost's governance/spend API (not bare `/health`), correlation metadata forwarding, no-substitution behavior codified and live-verified (Bifrost's fallback is opt-in per request via an explicit `fallbacks` array — omitting it means no substitution can occur by construction).
+- [ ] M4D-R.4 Gateway code (`src/modok/llm/gateway.py`): Bifrost backend, reusing `complete()`'s existing shape.
+- [ ] M4D-R.5 `ops/modok-platform/` installer rework: Bifrost-native-binary discovery/install/start/stop (checksum-verified download, launchd service) replaces LiteLLM-container + PostgreSQL (six components → five). Configurable inference host(s) for both Mac minis (primary M4 Pro/24 GB, secondary/48 GB) — no hardcoded hostnames/IPs.
+- [ ] M4D-R.6 Fail-closed parity extending `CTRL-PROP-018` for Bifrost's actual check mechanism.
+- [ ] M4D-R.7 Live verification that message content is absent from Bifrost's `logs.db` after a real call (direct SQLite inspection).
+- [ ] M4D-R.8 Documentation sweep: both HLDs, property register, affected LLDs/EARS, this Evolution Plan section, platform runbook, `docs/setup.md`. Explicitly supersede ADR-0012/ADR-0013.
+- [ ] M4D-R.9 Remove LiteLLM/Docker/PostgreSQL from MODOK's supported deployment dependencies once Bifrost passes acceptance.
+- [ ] M4D-R.10 Acceptance gate on dev hardware; memory measurement; prepare (without necessarily executing) the Mac-mini runbook for both machines.
+
+**Gate:** Native Bifrost operation without Docker or PostgreSQL; real local inference through Bifrost; persistent SQLite accounting with real correlation identifiers; message content confirmed absent from the accounting store by direct inspection; no automatic model substitution; fail-closed behavior on accounting/gateway failure; no unauthorized cloud calls; configurable remote inference endpoints; installer repeatability; backup/restore/rollback; measured gateway idle/active memory; no regression in existing test suites; CI green; `PRODUCTION_EXECUTION_ENABLED` stays `False`; issue #45 stays open; no M5 work begun.
+
+**Pure infrastructure-replacement milestone — no new model authority, no cloud spend, no M5 work, no distributed inference/sharding/new agent architecture.**
+
 ### M5 — Cloud workers, task decomposition and escalation
 
 **Goal:** Let stronger models plan or solve tasks that exceed local capability, without making every task a cloud request.
