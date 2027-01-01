@@ -30,6 +30,8 @@ LLD: `docs/llds/ctrl-context-retrieval.md`
 - [x] **CTRL-RETR-007** [U]: `resolve_retrieval_request` shall return `outcome="unresolved"` (not `"rejected"`) when the dispatched capability returns `status="error"` for a reason other than a path escape (e.g. file not found, `lid_recall` finds no matching feature/module) — `reference` is `None` in this case.
 - [x] **CTRL-RETR-008** [U]: `RetrievalOutcome.reference` shall be `None` whenever `outcome` is `"rejected"` or `"unresolved"`, and non-`None` whenever `outcome` is `"resolved"`.
 
+- [x] **CTRL-RETR-011** [U]: When `lid_recall_fn`'s response contains more than one candidate node for a `feature:`/`module:` request, `resolve_retrieval_request` shall prefer a `DocSection` node over a `File`/`TestFile` node, and shall try the next candidate (in that same priority order) rather than returning `"unresolved"` when the first candidate's own file no longer resolves (stale). Exactly one reference is returned per request — this milestone does not bundle every node a feature/module touches into a single retrieval.
+
 ## Determinism and no side effects
 
 - [x] **CTRL-RETR-009** [U]: `resolve_retrieval_request` shall perform no write of any kind — every dispatched capability is read-only (`SideEffect.NONE`), and this function itself persists nothing; persistence is the caller's (`run_executing_step`/`record_context_retrieval`) responsibility.

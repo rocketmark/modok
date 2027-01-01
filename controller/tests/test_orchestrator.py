@@ -13,7 +13,7 @@ from modok_controller import draft_pr as draft_pr_module
 from modok_controller.candidate_events import content_hash as compute_content_hash
 from modok_controller.execution import StepResult
 from modok_controller.policy import ActorType, ProjectPolicy
-from modok_controller.run_ledger import LiveIssueState, get_run
+from modok_controller.run_ledger import LiveIssueState, get_run, load_context_retrievals
 from modok_controller.orchestrator import run_cycle as _real_run_cycle
 
 _ENTRY_CONTENT_HASH = compute_content_hash(
@@ -351,6 +351,89 @@ def test_executing_retry_exhausted_fails_run(tmp_path):
 
     run_id_rows = sqlite3.connect(str(path)).execute("SELECT run_id, state FROM runs").fetchall()
     assert any(state == "FAILED" for _, state in run_id_rows)
+
+
+# @spec CTRL-ORCH-010
+def test_context_retrieval_retry_does_not_increment_repair_retry_count(tmp_path):
+    """A needs_more_context retry (StepResult.counts_as_repair_attempt=
+    False) resumes through RETRY_WAIT exactly like a repair retry, but
+    must never consume retry_count/MAX_REPAIR_ATTEMPTS -- that budget is
+    for repair attempts only (ADR-0015)."""
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1)])
+    attempts = {"n": 0}
+
+    def context_retrieval_then_advance(*a, **k):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return StepResult(
+                outcome="retry", reason="requested additional context: helper.py (resolved)",
+                counts_as_repair_attempt=False,
+            )
+        return _ALWAYS_ADVANCE
+
+    kwargs = dict(
+        path=path,
+        modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(),
+        run_executing_step_fn=context_retrieval_then_advance,
+        run_verifying_step_fn=lambda *a, **k: _ALWAYS_ADVANCE,
+    )
+
+    run_cycle("stagehand", _policy(), **kwargs)  # EXECUTING -> RETRY_WAIT (context retrieval)
+    run_cycle("stagehand", _policy(), **kwargs)  # RETRY_WAIT -> EXECUTING (the pause)
+    result3 = run_cycle("stagehand", _policy(), **kwargs)  # EXECUTING -> ... -> COMPLETED
+
+    assert len(result3.completed) == 1
+    run_id = result3.completed[0]
+    assert get_run(run_id, path=path)["retry_count"] == 0
+
+
+# @spec CTRL-ORCH-011
+def test_crash_between_context_retrieval_and_resumption_does_not_lose_or_duplicate_it(tmp_path):
+    """Simulates a crash/restart by simply calling run_cycle again from a
+    fresh process's perspective -- no in-memory state survives between
+    calls in this test harness already, which is exactly the property
+    being exercised: everything needed to resume lives in run_state.db."""
+    path = tmp_path / "run_state.db"
+    payload = _journal_payload([_entry(1)])
+    attempts = {"n": 0}
+
+    def context_retrieval_then_advance(run, repo_path, **k):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            from modok_controller.run_ledger import increment_context_retrieval_count, record_context_retrieval
+
+            record_context_retrieval(
+                run["run_id"], "helper.py", "read_file", "resolved", byte_size=10, path=path
+            )
+            increment_context_retrieval_count(run["run_id"], path=path)
+            return StepResult(
+                outcome="retry", reason="requested additional context: helper.py (resolved)",
+                counts_as_repair_attempt=False,
+            )
+        return _ALWAYS_ADVANCE
+
+    kwargs = dict(
+        path=path,
+        modok_call=lambda args: payload,
+        live_state_fetch=lambda run: _clean_live(),
+        run_executing_step_fn=context_retrieval_then_advance,
+        run_verifying_step_fn=lambda *a, **k: _ALWAYS_ADVANCE,
+    )
+
+    run_cycle("stagehand", _policy(), **kwargs)  # records the retrieval, -> RETRY_WAIT
+    run_id = sqlite3.connect(str(path)).execute("SELECT run_id FROM runs").fetchone()[0]
+    assert len(load_context_retrievals(run_id, path=path)) == 1  # recorded, durable, before any resumption
+
+    # "Crash and restart": subsequent run_cycle calls are the only thing
+    # that happens next -- nothing in-process carries over.
+    run_cycle("stagehand", _policy(), **kwargs)  # RETRY_WAIT -> EXECUTING (the pause)
+    result3 = run_cycle("stagehand", _policy(), **kwargs)
+
+    assert len(result3.completed) == 1
+    assert len(load_context_retrievals(run_id, path=path)) == 1  # neither lost nor duplicated
+    assert get_run(run_id, path=path)["context_retrieval_count"] == 1
 
 
 # @spec CTRL-ORCH-009 (via draft_pr's own gate)

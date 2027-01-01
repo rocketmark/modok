@@ -20,6 +20,7 @@ from typing import Callable
 
 from modok_controller.capabilities.read_only import lid_recall, quine_retrieve, read_file, text_search
 from modok_controller.capability import CapabilityResult
+from modok_controller.path_safety import PathEscapeError
 
 _MAPS_LAPS_PATTERN = r"(?i)(property-register|proof-obligation|\bMAPS\b|\bLAPS\b)"
 
@@ -229,3 +230,115 @@ def request_followup_context(
     """Resolve exactly one additional path, with the same stale/unresolved
     marking as compile_context -- never re-runs the ladder."""
     return _resolve_reference("code", path, repo_path, read_file_fn)
+
+
+@dataclass(frozen=True)
+class RetrievalOutcome:
+    """M4C: the result of dispatching one worker-requested retrieval.
+    `reference` is None whenever `outcome` is not "resolved" -- there is
+    no content to carry in that case. Never persisted as-is (the run
+    ledger stores only `capability_used`/`outcome`/a byte count, never
+    `reference.excerpt` -- CTRL-PROP-017)."""
+
+    reference: ContextReference | None
+    capability_used: str  # "read_file" | "lid_recall"
+    outcome: str  # "resolved" | "unresolved" | "rejected"
+
+
+def resolve_retrieval_request(
+    requested: str,
+    project_slug: str,
+    repo_path: Path,
+    *,
+    read_file_fn: Callable[..., CapabilityResult] = read_file,
+    lid_recall_fn: Callable[..., CapabilityResult] = lid_recall,
+) -> RetrievalOutcome:
+    """M4C: dispatches a worker's `needs_more_context` request to the one
+    existing read-only capability it actually names. "feature:<slug>" and
+    "module:<slug>" (exact prefix match only) route to lid_recall,
+    letting a worker navigate to a feature/module's LID record; anything
+    else -- a bare path, an unrecognized prefix, an empty string -- routes
+    to read_file, the pre-existing M3.6 behavior, unchanged.
+
+    Never raises: a PathEscapeError from read_file's own path-containment
+    check (CTRL-PROP-012) is caught here and turned into
+    outcome="rejected" -- this is the first caller of read_file for which
+    that exception must not become an uncaught exception, since it is now
+    driven by worker-supplied, not controller-supplied, input.
+
+    @spec CTRL-RETR-001 through CTRL-RETR-010
+    """
+    if requested.startswith("feature:"):
+        slug = requested[len("feature:"):]
+        if not slug:
+            return RetrievalOutcome(reference=None, capability_used="lid_recall", outcome="rejected")
+        result = lid_recall_fn(project_slug, feature_slug=slug)
+        return _retrieval_outcome_from_lid_recall(result, repo_path, read_file_fn)
+
+    if requested.startswith("module:"):
+        slug = requested[len("module:"):]
+        if not slug:
+            return RetrievalOutcome(reference=None, capability_used="lid_recall", outcome="rejected")
+        result = lid_recall_fn(project_slug, module_slug=slug)
+        return _retrieval_outcome_from_lid_recall(result, repo_path, read_file_fn)
+
+    try:
+        reference = _resolve_reference("code", requested, repo_path, read_file_fn)
+    except PathEscapeError:
+        return RetrievalOutcome(reference=None, capability_used="read_file", outcome="rejected")
+
+    if reference.status != "resolved":
+        return RetrievalOutcome(reference=None, capability_used="read_file", outcome="unresolved")
+    return RetrievalOutcome(reference=reference, capability_used="read_file", outcome="resolved")
+
+
+#: Within one lid_recall response, prefer a DocSection (the feature/
+#: module's own design doc) over a bare File/TestFile -- a worker asking
+#: for "feature:<slug>" is most naturally asking "show me its design,"
+#: and a File it also touches is something a bare read_file request can
+#: already name directly. Exactly one reference is resolved per request,
+#: consistent with this milestone's "one requested_path, one response"
+#: contract (see LLD Open Questions -- returning every node a
+#: feature/module touches is explicitly out of scope this milestone).
+_LID_NODE_PRIORITY = {"DocSection": 0, "File": 1, "TestFile": 2}
+
+
+def _retrieval_outcome_from_lid_recall(
+    result: CapabilityResult,
+    repo_path: Path,
+    read_file_fn: Callable[..., CapabilityResult],
+) -> RetrievalOutcome:
+    if result.status != "ok":
+        return RetrievalOutcome(reference=None, capability_used="lid_recall", outcome="unresolved")
+
+    nodes = sorted(
+        (
+            n for n in (result.data or {}).get("nodes", [])
+            if _node_props(n).get("node_type") in _LID_NODE_PRIORITY
+        ),
+        key=lambda n: _LID_NODE_PRIORITY[_node_props(n).get("node_type")],
+    )
+
+    for node in nodes:
+        props = _node_props(node)
+        node_type = props.get("node_type")
+        if node_type == "DocSection":
+            path = props.get("doc_path")
+            if not path:
+                continue
+            kind = _DOC_TYPE_TO_KIND.get(props.get("doc_type", ""), "lld")
+            line_start = props.get("line_start")
+            line_end = props.get("line_end")
+        else:
+            path = props.get("repo_path")
+            if not path:
+                continue
+            kind = "code" if node_type == "File" else "test"
+            line_start = line_end = None
+
+        reference = _resolve_reference(kind, path, repo_path, read_file_fn, line_start=line_start, line_end=line_end)
+        if reference.status != "resolved":
+            continue  # try the next candidate node rather than failing on a stale one
+        return RetrievalOutcome(reference=reference, capability_used="lid_recall", outcome="resolved")
+
+    return RetrievalOutcome(reference=None, capability_used="lid_recall", outcome="unresolved")

@@ -11,6 +11,7 @@ This module decides, and re-decides at every subsequent call boundary,
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -73,6 +74,7 @@ def _now() -> str:
 def _connect(path: Path | None) -> sqlite3.Connection:
     db_path = path if path is not None else RUN_STATE_PATH
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_existed_before_connect = db_path.exists()
     conn = sqlite3.connect(str(db_path))
     conn.execute(
         """
@@ -92,7 +94,9 @@ def _connect(path: Path | None) -> sqlite3.Connection:
             retry_count INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
-            blocked_reason TEXT
+            blocked_reason TEXT,
+            context_retrieval_count INTEGER NOT NULL DEFAULT 0,
+            execution_started_at TEXT
         )
         """
     )
@@ -107,7 +111,49 @@ def _connect(path: Path | None) -> sqlite3.Connection:
         )
         """
     )
+    # M4C (CTRL-PROP-017, CTRL-RUN-022): pointers and status only -- never
+    # the retrieved file/LID content itself.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS context_retrievals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            requested_reference TEXT NOT NULL,
+            capability_used TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            byte_size INTEGER NOT NULL DEFAULT 0,
+            retrieved_at TEXT NOT NULL
+        )
+        """
+    )
+    _migrate_runs_table_for_m4c(conn, db_path, db_existed_before_connect)
+    conn.commit()
     return conn
+
+
+def _migrate_runs_table_for_m4c(conn: sqlite3.Connection, db_path: Path, db_existed_before_connect: bool) -> None:
+    """CTRL-RUN-024: idempotent ALTER TABLE for a `runs` table that
+    predates M4C's two new columns -- a no-op for a fresh database (the
+    CREATE TABLE above already declares both). Takes a file-copy backup
+    before the ALTER, exactly once, per ADR-0003's "snapshot before any
+    schema migration" -- never repeated on a later connection once the
+    columns are present."""
+    existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    missing = [
+        col for col in ("context_retrieval_count", "execution_started_at") if col not in existing_cols
+    ]
+    if not missing:
+        return
+
+    if db_existed_before_connect:
+        backup_path = db_path.with_name(db_path.name + ".pre-m4c.bak")
+        if not backup_path.exists():
+            shutil.copy2(db_path, backup_path)
+
+    if "context_retrieval_count" in missing:
+        conn.execute("ALTER TABLE runs ADD COLUMN context_retrieval_count INTEGER NOT NULL DEFAULT 0")
+    if "execution_started_at" in missing:
+        conn.execute("ALTER TABLE runs ADD COLUMN execution_started_at TEXT")
 
 
 def create_run_from_candidate(
@@ -309,6 +355,18 @@ def check_before_execution(
         return ExecGateOutcome(blocked=True, reason=reason)
 
     if current_state == "AUTHORIZED":
+        # CTRL-RUN-020: set once, at the run's first AUTHORIZED->EXECUTING
+        # transition only -- never recomputed on a later RETRY_WAIT->
+        # EXECUTING re-entry, which would reset M4C's wall-clock budget on
+        # every repair/retrieval and never actually bound anything.
+        conn = _connect(path)
+        try:
+            conn.execute(
+                "UPDATE runs SET execution_started_at = ? WHERE run_id = ?", (_now(), run_id)
+            )
+            conn.commit()
+        finally:
+            conn.close()
         transition(run_id, "EXECUTING", reason="execution gate passed", path=path)
 
     return ExecGateOutcome(blocked=False)
@@ -352,5 +410,63 @@ def release_lease(run_id: str, *, path: Path | None = None) -> None:
             "UPDATE runs SET lease_owner = NULL, lease_expires_at = NULL WHERE run_id = ?", (run_id,)
         )
         conn.commit()
+    finally:
+        conn.close()
+
+
+# @spec CTRL-RUN-021
+def increment_context_retrieval_count(run_id: str, *, path: Path | None = None) -> int:
+    """M4C: independent of retry_count -- a context-retrieval retry never
+    touches retry_count/MAX_REPAIR_ATTEMPTS (see ADR-0015)."""
+    conn = _connect(path)
+    try:
+        conn.execute(
+            "UPDATE runs SET context_retrieval_count = context_retrieval_count + 1 WHERE run_id = ?",
+            (run_id,),
+        )
+        conn.commit()
+        return conn.execute(
+            "SELECT context_retrieval_count FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+
+# @spec CTRL-RUN-022
+def record_context_retrieval(
+    run_id: str,
+    requested_reference: str,
+    capability_used: str,
+    outcome: str,
+    *,
+    byte_size: int = 0,
+    path: Path | None = None,
+) -> None:
+    """M4C: pointers and status only (CTRL-PROP-017) -- never the
+    retrieved file/LID content itself."""
+    conn = _connect(path)
+    try:
+        conn.execute(
+            "INSERT INTO context_retrievals "
+            "(run_id, requested_reference, capability_used, outcome, byte_size, retrieved_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (run_id, requested_reference, capability_used, outcome, byte_size, _now()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# @spec CTRL-RUN-023
+def load_context_retrievals(run_id: str, *, path: Path | None = None) -> list[dict]:
+    """M4C: every retrieval recorded for this run, oldest (first-
+    requested) first -- an empty list, never None, when none exist."""
+    conn = _connect(path)
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM context_retrievals WHERE run_id = ? ORDER BY id ASC", (run_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
     finally:
         conn.close()

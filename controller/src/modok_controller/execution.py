@@ -10,37 +10,52 @@ idempotent, no duplicate side effects": each cycle call does bounded
 work and leaves a clear resumption point, never a long-running loop one
 crashed process could silently abandon mid-repair.
 
-needs_more_context escalates to BLOCKED rather than auto-retrying with
-expanded context this milestone -- both are named as acceptable in the
-Evolution Plan's own wording ("request bounded evidence or escalate");
-auto-retrying would require persisting an updated WorkPacket/allowed-path
-set across calls for a case this milestone's fixtures don't yet need.
-See docs/llds/ctrl-execution.md Open Questions.
+needs_more_context resolves the requested evidence through an existing
+read-only capability and resumes via RETRY_WAIT, bounded independently
+of repair attempts (M4C, docs/adr/0015-bounded-iterative-context-
+retrieval.md) -- closing the gap this module's own M4.4 docstring and
+docs/llds/ctrl-execution.md's Open Questions previously named as
+deliberately deferred. See docs/llds/ctrl-context-retrieval.md.
 
-@spec CTRL-EXEC-001 through CTRL-EXEC-011
+@spec CTRL-EXEC-001 through CTRL-EXEC-017
 """
 
 from __future__ import annotations
 
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 from modok_controller.capabilities.patch_apply import apply_patch
 from modok_controller.capabilities.runners import run_approved_command
 from modok_controller.capability import CapabilityResult
-from modok_controller.context_compiler import CompiledContext, compile_context
+from modok_controller.context_compiler import (
+    CompiledContext,
+    RetrievalOutcome,
+    compile_context,
+    resolve_retrieval_request,
+)
 from modok_controller.draft_pr import TaskResult
 from modok_controller.patch_proposal import PatchProposal, PatchProposalError, parse_patch_proposal
-from modok_controller.work_packet import WorkPacket, pack_work_packet, save_work_packet
+from modok_controller.run_ledger import (
+    increment_context_retrieval_count,
+    load_context_retrievals,
+    record_context_retrieval,
+)
+from modok_controller.work_packet import WorkPacket, WorkPacketTooLargeError, pack_work_packet, save_work_packet
 from modok_controller.worker_adapter import WorkerInvocation, invoke_worker
 from modok_controller.worktree import create_worktree, reset_worktree, worktree_exists, worktree_handle_for
 
 MAX_REPAIR_ATTEMPTS = 2
+MAX_CONTEXT_RETRIEVALS = 3
+MAX_EXECUTION_WALLCLOCK_SECONDS = 1800  # 30 minutes; see docs/llds/ctrl-context-retrieval.md Decisions
 TOKEN_BUDGET = 60_000
 RESERVED_OUTPUT_TOKENS = 4_000
 WORK_PACKET_MAX_BYTES = 2_000_000
+
+_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 @dataclass(frozen=True)
@@ -50,6 +65,11 @@ class StepResult:
     changed_paths: tuple[str, ...] = ()
     commands_executed: tuple[str, ...] = ()
     diff: str = ""
+    # M4C: False only for a context-retrieval retry -- _advance_run must
+    # not count it against retry_count/MAX_REPAIR_ATTEMPTS, which bounds
+    # repair attempts only (CTRL-ORCH-010). Every other retry cause keeps
+    # the pre-M4C default unchanged.
+    counts_as_repair_attempt: bool = True
 
 
 def _allowed_paths_from(compiled: CompiledContext) -> tuple[str, ...]:
@@ -58,6 +78,85 @@ def _allowed_paths_from(compiled: CompiledContext) -> tuple[str, ...]:
         r.path for r in compiled.references
         if r.kind in ("code", "test") and r.status == "resolved"
     }))
+
+
+def _elapsed_seconds_since(timestamp: str) -> float:
+    started = datetime.strptime(timestamp, _TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - started).total_seconds()
+
+
+def _load_accumulated_references(
+    run_id: str,
+    project_slug: str,
+    repo_path: Path,
+    *,
+    load_context_retrievals_fn,
+    resolve_retrieval_request_fn,
+    db_path: Path | None,
+):
+    # @spec CTRL-EXEC-013: re-resolved fresh every attempt, never from
+    # stored content -- context_retrievals holds pointers only.
+    refs = []
+    for row in load_context_retrievals_fn(run_id, path=db_path):
+        if row["outcome"] != "resolved":
+            continue
+        retrieval: RetrievalOutcome = resolve_retrieval_request_fn(
+            row["requested_reference"], project_slug, repo_path
+        )
+        if retrieval.outcome == "resolved" and retrieval.reference is not None:
+            refs.append(retrieval.reference)
+    return tuple(refs)
+
+
+def _with_extra_references(compiled: CompiledContext, extra: tuple) -> CompiledContext:
+    return replace(compiled, references=compiled.references + extra)
+
+
+def _handle_needs_more_context(
+    run: dict,
+    repo_path: Path,
+    proposal: PatchProposal,
+    packing_context: CompiledContext,
+    *,
+    resolve_retrieval_request_fn,
+    record_context_retrieval_fn,
+    increment_context_retrieval_count_fn,
+    db_path: Path | None,
+) -> StepResult:
+    # @spec CTRL-EXEC-007 (exhausted), CTRL-EXEC-015 (honored)
+    context_retrieval_count = run.get("context_retrieval_count", 0)
+    if context_retrieval_count >= MAX_CONTEXT_RETRIEVALS:
+        return StepResult(
+            outcome="blocked",
+            reason=(
+                f"context-retrieval budget exhausted "
+                f"({context_retrieval_count}/{MAX_CONTEXT_RETRIEVALS}); "
+                f"last request: {proposal.requested_path}"
+            ),
+        )
+
+    requested = proposal.requested_path
+    retrieval: RetrievalOutcome = resolve_retrieval_request_fn(requested, run["project_slug"], repo_path)
+
+    # @spec CTRL-EXEC-016: a request that resolves to a reference already
+    # present (this attempt's own compiled+accumulated set) is recorded
+    # as "duplicate", not "resolved" -- still consumes the budget.
+    already_present = retrieval.reference is not None and any(
+        r.path == retrieval.reference.path for r in packing_context.references
+    )
+    outcome = "duplicate" if already_present else retrieval.outcome
+    byte_size = len((retrieval.reference.excerpt or "").encode("utf-8")) if retrieval.reference else 0
+
+    record_context_retrieval_fn(
+        run["run_id"], requested, retrieval.capability_used, outcome, byte_size=byte_size, path=db_path
+    )
+    increment_context_retrieval_count_fn(run["run_id"], path=db_path)
+
+    return StepResult(
+        outcome="retry",
+        reason=f"requested additional context: {requested} ({outcome})",
+        counts_as_repair_attempt=False,
+    )
 
 
 def _build_packet(run_id: str, compiled: CompiledContext, allowed_paths: tuple[str, ...]) -> WorkPacket:
@@ -92,6 +191,10 @@ def run_executing_step(
     reset_worktree_fn=reset_worktree,
     worktree_handle_for_fn=worktree_handle_for,
     save_work_packet_fn=save_work_packet,
+    resolve_retrieval_request_fn: Callable[..., RetrievalOutcome] = resolve_retrieval_request,
+    record_context_retrieval_fn=record_context_retrieval,
+    increment_context_retrieval_count_fn=increment_context_retrieval_count,
+    load_context_retrievals_fn=load_context_retrievals,
     db_path: Path | None = None,
 ) -> StepResult:
     """One EXECUTING attempt: compile -> pack -> invoke -> validate ->
@@ -103,7 +206,16 @@ def run_executing_step(
     run_id = run["run_id"]
     pinned_commit = run["pinned_content_hash"]
 
+    # @spec CTRL-EXEC-012: cheapest check first, before any capability or
+    # worker call.
+    execution_started_at = run.get("execution_started_at")
+    if execution_started_at and _elapsed_seconds_since(execution_started_at) > MAX_EXECUTION_WALLCLOCK_SECONDS:
+        return StepResult(outcome="blocked", reason="execution wall-clock budget exceeded")
+
     compiled = compile_context_fn(run["project_slug"], run["ticket_id"], repo_path)
+    # @spec CTRL-EXEC-017: allowed_paths derives from compile_context's own
+    # references only -- computed before any retrieved reference is
+    # appended, so retrieval can never expand write authority.
     allowed_paths = _allowed_paths_from(compiled)
     if not allowed_paths:
         return StepResult(
@@ -111,7 +223,23 @@ def run_executing_step(
             reason="no modifiable files were resolved from context for this ticket",
         )
 
-    packet = _build_packet(run_id, compiled, allowed_paths)
+    # @spec CTRL-EXEC-013: accumulated retrievals appended strictly after
+    # the originally-compiled references -- prefix-cache-friendly.
+    retrieved_refs = _load_accumulated_references(
+        run_id,
+        run["project_slug"],
+        repo_path,
+        load_context_retrievals_fn=load_context_retrievals_fn,
+        resolve_retrieval_request_fn=resolve_retrieval_request_fn,
+        db_path=db_path,
+    )
+    packing_context = compiled if not retrieved_refs else _with_extra_references(compiled, retrieved_refs)
+
+    try:
+        packet = _build_packet(run_id, packing_context, allowed_paths)
+    except WorkPacketTooLargeError as exc:
+        # @spec CTRL-EXEC-014
+        return StepResult(outcome="blocked", reason=f"context size budget exceeded: {exc}")
     save_work_packet_fn(packet, max_bytes=WORK_PACKET_MAX_BYTES, path=db_path)
 
     if worktree_exists_fn(run_id):
@@ -142,12 +270,15 @@ def run_executing_step(
         return StepResult(outcome="blocked", reason=f"model reported blocked: {proposal.explanation}")
 
     if proposal.completion_status == "needs_more_context":
-        return StepResult(
-            outcome="blocked",
-            reason=(
-                f"model requested additional context ({proposal.requested_path}) "
-                f"not provided this milestone: {proposal.explanation}"
-            ),
+        return _handle_needs_more_context(
+            run,
+            repo_path,
+            proposal,
+            packing_context,
+            resolve_retrieval_request_fn=resolve_retrieval_request_fn,
+            record_context_retrieval_fn=record_context_retrieval_fn,
+            increment_context_retrieval_count_fn=increment_context_retrieval_count_fn,
+            db_path=db_path,
         )
 
     apply_result = apply_patch_fn(handle.path, proposal.diff, packet.allowed_paths)
