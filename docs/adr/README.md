@@ -17,5 +17,6 @@ Numbered, append-only. A *settled* decision is never edited in place — if it c
 | [0009](0009-revision-specific-authorization.md) | Revision-specific, actor-attributed authorization (amends 0004) | Accepted (finalized 2026-12-30: revocation, self-authorization, material-change handling) |
 | [0010](0010-github-publication-reconciliation.md) | GitHub publication exactly-once semantics via reconciliation (amends 0005) | Accepted (finalized 2026-12-30: three-outcome check closes the uncertain-outcome loophole) |
 | [0011](0011-llm-gateway-reuse-and-cross-plane-resource-contention.md) | LLM gateway reuse via CLI/JSON; cross-plane oMLX contention (amends 0002, 0006) | Accepted |
-| [0012](0012-litellm-optional-gateway-and-postgres-accounting.md) | LiteLLM as an optional gateway backend; Postgres accounting; native platform installer (amends 0002, 0006, 0011) | Accepted |
-| [0013](0013-litellm-container-hybrid-deployment.md) | LiteLLM runs containerized; Postgres/Quine/oMLX/MODOK/controller stay native (amends 0012) | Accepted |
+| [0012](0012-litellm-optional-gateway-and-postgres-accounting.md) | LiteLLM as an optional gateway backend; Postgres accounting; native platform installer (amends 0002, 0006, 0011) | Superseded by 0014 |
+| [0013](0013-litellm-container-hybrid-deployment.md) | LiteLLM runs containerized; Postgres/Quine/oMLX/MODOK/controller stay native (amends 0012) | Superseded by 0014 |
+| [0014](0014-bifrost-native-gateway-supersedes-litellm.md) | Bifrost as the native gateway backend; SQLite accounting; supersedes LiteLLM/Postgres/Docker (supersedes 0012, 0013; touches 0006) | Accepted |

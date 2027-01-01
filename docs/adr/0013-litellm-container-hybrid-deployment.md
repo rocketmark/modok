@@ -1,6 +1,6 @@
 # ADR-0013: LiteLLM runs containerized; Postgres/Quine/oMLX/MODOK/controller stay native (amends ADR-0012)
 
-Status: Accepted
+Status: Superseded by [0014](0014-bifrost-native-gateway-supersedes-litellm.md) (2027-01-01) — the packaging defect this ADR worked around with a container is specific to LiteLLM; Bifrost (a native Go binary) has no equivalent defect, so the native-host-services stance ADR-0012 originally took is restored, not abandoned. Kept in full below, unedited, as the historical record this project's ADR convention requires.
 Date: 2026-12-31
 
 ## Context
