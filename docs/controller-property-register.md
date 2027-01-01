@@ -252,6 +252,21 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Disposition:** Resolved. Evidence landed at the LLM Gateway LLD's M4D-R section (`tests/test_llm_gateway.py`'s `LLM-BIFROST-*` coverage), live-verified during implementation (#54).
 - **Evidence design:** A mocked-unreachable quota-check with a mocked-healthy `/health` response still raises `LLMBudgetUnavailableError` and makes no call; a mocked-empty `budgets` array does the same; a cloud-capable route is refused when MODOK's own local ceiling is exhausted even if Bifrost reports budget available.
 
+## M4C properties (added during M4C — Bounded Iterative Context Retrieval)
+
+### CTRL-PROP-019: Exhausting a context-retrieval bound always fails closed to BLOCKED, never an unbounded expansion or an uncaught exception
+
+- **Behavioral segment:** `run_executing_step`'s `needs_more_context` handling, `resolve_retrieval_request` (`context_compiler.py`), `run_ledger`'s `context_retrieval_count`/`execution_started_at` (M4C)
+- **Claim:** For each of the three independent bounds this milestone introduces — retrieval-iteration count (`MAX_CONTEXT_RETRIEVALS`), work-packet context size (`WorkPacketTooLargeError`), and wall-clock execution time (`MAX_EXECUTION_WALLCLOCK_SECONDS`) — reaching or exceeding it produces `StepResult(outcome="blocked", ...)` with a bound-specific reason, never a further retrieval attempt, never an uncaught exception, and never a retrieved reference silently dropped to fit. A requested reference that resolves outside the repository (a path-traversal/escape attempt) is rejected (never read) and still counted against the iteration bound, never granted unlimited free attempts.
+- **Quantifiers:** For every `needs_more_context` response, at every value of `context_retrieval_count` from `0` through and past `MAX_CONTEXT_RETRIEVALS`; for every accumulated-reference set, at and past the work-packet token budget; for every run, at and past `MAX_EXECUTION_WALLCLOCK_SECONDS` since `execution_started_at`; for every requested reference, including one that resolves outside the repository root via a symlink or `..` segment.
+- **Property class:** Safety / fail-closed invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0015-bounded-iterative-context-retrieval.md`, `docs/llds/ctrl-context-retrieval.md`.
+- **Consequence if false:** A worker could loop on `needs_more_context` indefinitely (unbounded inference/time cost), a crafted request could read a file outside the intended repository, or a growing work packet could crash the run instead of failing closed.
+- **Downstream dependencies:** none.
+- **Priority:** High.
+- **Disposition:** Approved, evidence design required before this milestone's implementation is considered done (not deferred).
+- **Evidence design:** example-tested against a real `PathEscapeError`-raising request (not merely a mocked rejection), a real `WorkPacketTooLargeError` raised by an actually-oversized accumulated reference set, a real elapsed-time check against a stubbed clock past the wall-clock bound, and a repeated identical request that still increments `context_retrieval_count` rather than looping for free.
+
 ## Residual note
 
 These ten properties from M0/M1, plus seven from M2, are the ones each review round specifically asked to be identified. They are not claimed to be exhaustive — a fuller property-discovery pass belongs with each owning LLD as further milestones add code, per standard MAPS/LID integration (MAPS runs "after a LID map or equivalent understanding exists"). The M1 properties were registered ahead of their code and required evidence design at each owning LLD; the M2 properties were registered alongside already-built, already-tested code, several (CTRL-PROP-013 specifically) verified empirically against this machine before implementation even began, precisely because the claim could not safely be assumed true from documentation or precedent alone. Evidence design for every property remains ordinary tests-first LID sequencing, not something deferred to M6 (which concerns only whether a formal LAPS proof is later built for any of these, a separate and higher bar).
