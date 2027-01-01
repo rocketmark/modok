@@ -249,8 +249,8 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Consequence if false:** Unmetered or unauthorized cloud spend proceeds because a health check — or an empty-but-unconfirmed budget array — was mistaken for proof of working budget enforcement. The empty-array ambiguity was found live during M4D-R's own dependency preflight (a virtual key with no budget attached returns the same empty `budgets` array a broken check would), not assumed safe.
 - **Downstream dependencies:** none.
 - **Priority:** High.
-- **Disposition:** Candidate. Evidence design required at the LLM Gateway LLD's M4D section, before code.
-- **Evidence design:** Required before M4D's gateway code. Must include: a mocked-unreachable spend-check with a mocked-healthy `/health` response still raises `LLMBudgetUnavailableError` and makes no call; a cloud-capable route is refused when MODOK's own local ceiling is exhausted even if LiteLLM reports budget available.
+- **Disposition:** Resolved. Evidence landed at the LLM Gateway LLD's M4D-R section (`tests/test_llm_gateway.py`'s `LLM-BIFROST-*` coverage), live-verified during implementation (#54).
+- **Evidence design:** A mocked-unreachable quota-check with a mocked-healthy `/health` response still raises `LLMBudgetUnavailableError` and makes no call; a mocked-empty `budgets` array does the same; a cloud-capable route is refused when MODOK's own local ceiling is exhausted even if Bifrost reports budget available.
 
 ## Residual note
 
