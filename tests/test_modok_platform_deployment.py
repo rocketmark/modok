@@ -34,6 +34,15 @@ INSTALLER = OPS_DIR / "modok-platform"
 # string instead of overriding a pinned-digest constant.
 BIFROST_PINNED_CHECKSUM = "de5102d48a5f93a8afd044dd4126e24287833c042cdaaef984d949ef4036d2d0"
 
+# bifrost.sh's platform check calls `uname -s`/`uname -m` directly (not
+# Python's sys.platform) -- these tests must run correctly in CI on Linux
+# runners too (this repo's "Test" workflow is ubuntu-latest), so ensure_
+# bifrost_binary's own tests fake `uname` to report darwin/arm64 rather
+# than inheriting the CI runner's real, irrelevant platform. A real CI
+# failure found and fixed during M4D-R: these tests passed locally on this
+# macOS dev laptop and failed on the very first push to ubuntu-latest.
+FAKE_UNAME_DARWIN_ARM64 = "case \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; esac"
+
 
 def _make_fake_bin(tmp_path: Path, scripts: dict[str, str]) -> Path:
     """Writes fake executables into tmp_path/fakebin and returns the dir,
@@ -200,6 +209,7 @@ def test_ensure_bifrost_binary_refuses_mismatched_checksum(tmp_path):
         {
             "curl": "touch \"${3}\"",  # `-fsSL -o <path> <url>`: $3 is the target path
             "shasum": "echo 'deadbeef00000000000000000000000000000000000000000000000000000000  x'",
+            "uname": FAKE_UNAME_DARWIN_ARM64,
         },
     )
     env = dict(os.environ)
@@ -224,6 +234,7 @@ def test_ensure_bifrost_binary_installs_on_matching_checksum(tmp_path):
         {
             "curl": "touch \"${3}\"",
             "shasum": f"echo '{BIFROST_PINNED_CHECKSUM}  x'",
+            "uname": FAKE_UNAME_DARWIN_ARM64,
         },
     )
     env = dict(os.environ)
@@ -256,6 +267,7 @@ def test_ensure_bifrost_binary_skips_download_when_already_correct(tmp_path):
         {
             "curl": f"touch {downloaded_marker}",
             "shasum": f"echo '{BIFROST_PINNED_CHECKSUM}  x'",
+            "uname": FAKE_UNAME_DARWIN_ARM64,
         },
     )
     env = dict(os.environ)
@@ -339,6 +351,7 @@ def test_install_real_run_does_not_fail_on_fresh_modok_home(tmp_path):
         {
             "curl": "touch \"${3}\"",
             "shasum": f"echo '{BIFROST_PINNED_CHECKSUM}  x'",
+            "uname": FAKE_UNAME_DARWIN_ARM64,
         },
     )
     env["PATH"] = f"{fakebin}:{env['PATH']}"
