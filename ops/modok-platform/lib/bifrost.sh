@@ -135,7 +135,11 @@ with open(path, "rb") as f:
     cfg = tomllib.load(f)
 hosts = []
 for b in cfg.get("llm", {}).get("backends", []):
-    if b.get("protocol") != "openai" or b.get("accounting") == "litellm":
+    # accounting="bifrost" is MODOK's own route INTO Bifrost, not an
+    # inference host for Bifrost to proxy TO -- registering it as a
+    # provider would be circular. accounting="litellm" is the superseded
+    # M4D value, never registered either.
+    if b.get("protocol") != "openai" or b.get("accounting") in ("litellm", "bifrost"):
         continue
     ep = b.get("endpoint", "")
     base = ep[: -len("/v1")] if ep.endswith("/v1") else ep
@@ -155,6 +159,7 @@ import json, sys, urllib.request
 
 endpoint, setup_token, hosts_json = sys.argv[1], sys.argv[2], sys.argv[3]
 hosts = json.loads(hosts_json)
+headers = {"Content-Type": "application/json", "X-Bifrost-Setup-Token": setup_token}
 
 for h in hosts:
     body = json.dumps({
@@ -164,10 +169,7 @@ for h in hosts:
         "custom_provider_config": {"base_provider_type": "openai", "is_key_less": not bool(h["api_key"])},
     }).encode()
     req = urllib.request.Request(
-        f"{endpoint}/api/providers/{h['provider_name']}",
-        data=body,
-        method="PUT",
-        headers={"Content-Type": "application/json", "X-Bifrost-Setup-Token": setup_token},
+        f"{endpoint}/api/providers/{h['provider_name']}", data=body, method="PUT", headers=headers,
     )
     try:
         urllib.request.urlopen(req, timeout=5)
@@ -178,11 +180,42 @@ for h in hosts:
                 f"{endpoint}/api/providers",
                 data=json.dumps({"provider": h["provider_name"], **json.loads(body)}).encode(),
                 method="POST",
-                headers={"Content-Type": "application/json", "X-Bifrost-Setup-Token": setup_token},
+                headers=headers,
             )
             urllib.request.urlopen(req, timeout=5)
         else:
             raise
+
+    # A provider with a real (non-key-less) api_key needs an actual key
+    # registered too -- a real gap found live (M4D-R acceptance): the
+    # provider alone is not enough, Bifrost refuses the call with
+    # "no_key_supports_model" until a key exists. Idempotent: list first,
+    # only create if none of the existing keys already cover this model.
+    if h["api_key"]:
+        list_req = urllib.request.Request(
+            f"{endpoint}/api/providers/{h['provider_name']}/keys", headers=headers,
+        )
+        with urllib.request.urlopen(list_req, timeout=5) as resp:
+            existing = json.load(resp).get("keys") or []
+        if not any(h["model"] in (k.get("models") or []) for k in existing):
+            # Bifrost requires key `name` to be unique ACROSS providers, not
+            # just within one -- a real 409 found live ("API key names must
+            # be unique across providers") when two providers' keys both
+            # defaulted to an empty name. Deriving the name from the
+            # provider name keeps it unique by construction.
+            key_req = urllib.request.Request(
+                f"{endpoint}/api/providers/{h['provider_name']}/keys",
+                data=json.dumps({
+                    "name": f"{h['provider_name']}-key",
+                    "value": h["api_key"],
+                    "models": [h["model"]],
+                    "weight": 1.0,
+                }).encode(),
+                method="POST",
+                headers=headers,
+            )
+            urllib.request.urlopen(key_req, timeout=5)
+
     print(f"provider {h['provider_name']}: ensured ({h['base_url']})")
 PYEOF
 }
@@ -224,7 +257,7 @@ with open(path, "rb") as f:
     cfg = tomllib.load(f)
 hosts = []
 for b in cfg.get("llm", {}).get("backends", []):
-    if b.get("protocol") != "openai" or b.get("accounting") == "litellm":
+    if b.get("protocol") != "openai" or b.get("accounting") in ("litellm", "bifrost"):
         continue
     hosts.append({"provider": f"omlx-{b.get('name') or 'default'}", "model": b.get("model", "")})
 print(json.dumps(hosts))
@@ -237,7 +270,12 @@ import json, sys, urllib.request
 endpoint, setup_token, hosts_json, budget_limit, budget_reset = sys.argv[1:6]
 hosts = json.loads(hosts_json)
 provider_configs = [
-    {"provider": h["provider"], "allow_all_keys": True, "allowed_models": [h["model"]] if h["model"] else []}
+    # key_ids (not "keys"/"allow_all_keys" alone) is the field that
+    # actually grants key access -- a real 400 ("no keys found for
+    # provider") found live during M4D-R acceptance: allow_all_keys=true
+    # with key_ids omitted still denies every key. ["*"] grants every key
+    # registered on that provider.
+    {"provider": h["provider"], "key_ids": ["*"], "allowed_models": [h["model"]] if h["model"] else []}
     for h in hosts
 ]
 body = json.dumps({
