@@ -14,6 +14,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from modok.llm.errors import LLMConfigError
 from modok.llm.gateway import _load_config, _resolve_backends, complete
 
 _WORKER_BACKEND_NAME = "local-mlx-qwen"
@@ -21,7 +22,16 @@ _WORKER_BACKEND_NAME = "local-mlx-qwen"
 
 def _configured_worker_backend() -> dict | None:
     cfg = _load_config()
-    for b in _resolve_backends(cfg):
+    try:
+        backends = _resolve_backends(cfg)
+    except LLMConfigError:
+        # M4D-R: a real ~/.modok/config.toml mid-migration (e.g. still
+        # carrying a superseded accounting="litellm" entry alongside this
+        # backend) makes the whole list unresolvable -- same as "not
+        # configured" from this skip-gracefully test's point of view, not
+        # a reason to fail collection entirely.
+        return None
+    for b in backends:
         if b["name"] == _WORKER_BACKEND_NAME:
             return b
     return None

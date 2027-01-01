@@ -56,12 +56,14 @@ class CompletionUsage:
 
 @dataclass(frozen=True)
 class CorrelationIds:
-    """M4D: pointers only (ADR-0007's pointer-first rule extended to the
-    LiteLLM accounting plane) -- forwarded as request metadata so a spend
-    row can be traced back to the controller's own run ledger. ticket_id is
-    the GitHub issue; this codebase has no separate issue/task split yet.
-    request_id is minted fresh per complete() call, the finest-grained
-    handle available."""
+    """M4D (reused as-is by M4D-R's Bifrost backend): pointers only
+    (ADR-0007's pointer-first rule extended to the accounting plane) --
+    forwarded as three request headers (docs/llds/llm-gateway.md "Bifrost
+    Backend & Accounting Correlation") so a spend row can be traced back
+    to the controller's own run ledger. ticket_id is the GitHub issue;
+    this codebase has no separate issue/task split yet. request_id is
+    minted fresh per complete() call, the finest-grained handle
+    available."""
 
     project_slug: str
     ticket_id: str
