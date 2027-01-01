@@ -1,12 +1,13 @@
-"""Tests for ops/modok-platform/ (M4D) -- the unified installer/lifecycle
-package. Shells out to the real bash scripts with fake external tools on
-PATH (brew/docker/pg_isready/openssl/...) so these run fast and without any
-real service. Each test cites the EARS spec it verifies.
+"""Tests for ops/modok-platform/ (M4D; reworked for Bifrost in M4D-R) --
+the unified installer/lifecycle package. Shells out to the real bash
+scripts with fake external tools on PATH (curl/shasum/pgrep/launchctl/...)
+so these run fast and without any real service.
 
-LiteLLM runs containerized (ADR-0013) -- "docker" is faked the same way
-brew/pg_isready/curl are, never assumed absent just because it isn't
-explicitly stubbed in a given test (this real host may have a real Docker
-daemon running).
+M4D-R replaces LiteLLM+PostgreSQL+Docker with Bifrost's native binary +
+embedded SQLite -- "docker"/"brew"/"pg_isready"/"createdb" are no longer
+platform dependencies at all (not faked-absent, simply irrelevant). See
+docs/adr/0014-bifrost-native-gateway-supersedes-litellm.md and
+docs/specs/modok-platform-deployment.md.
 
 See docs/specs/modok-platform-deployment.md.
 """
@@ -26,12 +27,28 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 OPS_DIR = REPO_ROOT / "ops" / "modok-platform"
 INSTALLER = OPS_DIR / "modok-platform"
 
+# Must match lib/discover.sh's/lib/bifrost.sh's hardcoded pin exactly --
+# tests fake `shasum` to return this (or a deliberately different value)
+# rather than overriding the pin itself, the same way the old LiteLLM tests
+# faked `docker inspect` to return a matching/mismatching image@digest
+# string instead of overriding a pinned-digest constant.
+BIFROST_PINNED_CHECKSUM = "de5102d48a5f93a8afd044dd4126e24287833c042cdaaef984d949ef4036d2d0"
+
+# bifrost.sh's platform check calls `uname -s`/`uname -m` directly (not
+# Python's sys.platform) -- these tests must run correctly in CI on Linux
+# runners too (this repo's "Test" workflow is ubuntu-latest), so ensure_
+# bifrost_binary's own tests fake `uname` to report darwin/arm64 rather
+# than inheriting the CI runner's real, irrelevant platform. A real CI
+# failure found and fixed during M4D-R: these tests passed locally on this
+# macOS dev laptop and failed on the very first push to ubuntu-latest.
+FAKE_UNAME_DARWIN_ARM64 = "case \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; esac"
+
 
 def _make_fake_bin(tmp_path: Path, scripts: dict[str, str]) -> Path:
     """Writes fake executables into tmp_path/fakebin and returns the dir,
     to be prepended to PATH ahead of the real tools."""
     fakebin = tmp_path / "fakebin"
-    fakebin.mkdir()
+    fakebin.mkdir(exist_ok=True)
     for name, body in scripts.items():
         script = fakebin / name
         script.write_text(f"#!/usr/bin/env bash\n{body}\n")
@@ -40,25 +57,20 @@ def _make_fake_bin(tmp_path: Path, scripts: dict[str, str]) -> Path:
 
 
 def _env_everything_absent(tmp_path: Path) -> dict:
-    """PATH with no brew/docker/omlx present at all -- every component
+    """PATH with no omlx/bifrost binary present at all -- every component
     discovers as absent except what we fake present below."""
     fakebin = _make_fake_bin(
         tmp_path,
         {
             "curl": "exit 1",  # nothing answers any health endpoint
-            "pg_isready": "exit 1",
             "pgrep": "exit 1",
-            # Isolate from whatever docker/litellm this real host actually
-            # has running (e.g. after a real modok-platform install was
-            # run here) -- tests must not depend on the running machine's
-            # state.
-            "docker": "exit 1",
+            "launchctl": "exit 0",
         },
     )
     env = dict(os.environ)
     env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
     env["MODOK_HOME"] = str(tmp_path / "dot-modok")
-    env.pop("HOMEBREW_PREFIX", None)
+    env["MODOK_BIFROST_PLIST_PATH"] = str(tmp_path / "fake-launchagents" / "io.modok.bifrost.plist")
     return env
 
 
@@ -74,7 +86,9 @@ def _run(args: list[str], env: dict, cwd: Path | None = None) -> subprocess.Comp
 
 
 # @spec DEPLOY-PLATFORM-001
-def test_discover_all_reports_six_components(tmp_path):
+def test_discover_all_reports_five_components(tmp_path):
+    """M4D-R: five components, not six -- PostgreSQL and Docker are no
+    longer platform dependencies."""
     env = _env_everything_absent(tmp_path)
     result = subprocess.run(
         ["bash", "-c", f"source {OPS_DIR / 'lib' / 'discover.sh'} && discover_all {REPO_ROOT}"],
@@ -84,7 +98,7 @@ def test_discover_all_reports_six_components(tmp_path):
     )
     lines = [l for l in result.stdout.splitlines() if l.strip()]
     names = {l.split()[0] for l in lines}
-    assert names == {"modok", "controller", "quine", "omlx", "postgres", "litellm"}
+    assert names == {"modok", "controller", "quine", "omlx", "bifrost"}
 
 
 # @spec DEPLOY-PLATFORM-001, DEPLOY-PLATFORM-002
@@ -114,202 +128,159 @@ def test_discover_quine_stopped_when_jar_present_but_nothing_answers(tmp_path):
     assert result.stdout.strip() == "stopped modok-managed"
 
 
-# @spec DEPLOY-PLATFORM-006
-def test_discover_postgres_absent_when_brew_formula_missing(tmp_path):
-    fakebin = _make_fake_bin(tmp_path, {"brew": "exit 1"})
+# ---------------------------------------------------------------------------
+# Bifrost discovery (M4D-R)
+# ---------------------------------------------------------------------------
+
+
+def _discover_bifrost(tmp_path: Path, extra_scripts: dict[str, str] | None = None) -> str:
+    fakebin = _make_fake_bin(tmp_path, {**{"curl": "exit 1", "pgrep": "exit 1"}, **(extra_scripts or {})})
     env = dict(os.environ)
     env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
     env["MODOK_HOME"] = str(tmp_path / "dot-modok")
     result = subprocess.run(
-        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'discover.sh'} && discover_postgres"],
+        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'discover.sh'} && discover_bifrost"],
         env=env,
         capture_output=True,
         text=True,
     )
-    assert result.stdout.strip() == "absent n/a"
+    return result.stdout.strip()
 
 
-# @spec DEPLOY-PLATFORM-006
-def test_discover_postgres_classified_external_without_modok_marker(tmp_path):
-    fakebin = _make_fake_bin(
-        tmp_path, {"brew": "echo 'postgresql@17 17.12'", "pg_isready": "exit 0"}
+# @spec DEPLOY-PLATFORM-001
+def test_discover_bifrost_absent_when_binary_missing(tmp_path):
+    assert _discover_bifrost(tmp_path) == "absent modok-managed"
+
+
+# @spec DEPLOY-PLATFORM-011 (checksum mismatch treated as absent, same principle M4D applied to litellm's image tag)
+def test_discover_bifrost_checksum_mismatch_treated_as_absent(tmp_path):
+    modok_home = tmp_path / "dot-modok"
+    bifrost_dir = modok_home / "bifrost"
+    bifrost_dir.mkdir(parents=True)
+    binary = bifrost_dir / "bifrost-http"
+    binary.write_bytes(b"not the real binary")
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    result = _discover_bifrost(
+        tmp_path, {"shasum": "echo 'deadbeef00000000000000000000000000000000000000000000000000000000  x'"}
     )
-    env = dict(os.environ)
-    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
-    env["MODOK_HOME"] = str(tmp_path / "dot-modok")
-    result = subprocess.run(
-        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'discover.sh'} && discover_postgres"],
-        env=env,
-        capture_output=True,
-        text=True,
+    assert result == "absent modok-managed"
+
+
+# @spec DEPLOY-PLATFORM-001
+def test_discover_bifrost_stopped_when_checksum_ok_but_nothing_answers(tmp_path):
+    modok_home = tmp_path / "dot-modok"
+    bifrost_dir = modok_home / "bifrost"
+    bifrost_dir.mkdir(parents=True)
+    binary = bifrost_dir / "bifrost-http"
+    binary.write_bytes(b"pretend-binary")
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    result = _discover_bifrost(
+        tmp_path, {"shasum": f"echo '{BIFROST_PINNED_CHECKSUM}  x'", "pgrep": "exit 1"}
     )
-    assert result.stdout.strip() == "healthy external"
+    assert result == "stopped modok-managed"
 
 
-_CORE_TOOLS = (
-    "bash", "curl", "grep", "sed", "awk", "cat", "mkdir", "chmod", "date",
-    "mktemp", "dirname", "basename", "id", "readlink", "python3", "tail",
-)
-
-
-def _minimal_real_path(tmp_path: Path) -> Path:
-    """A PATH containing only symlinks to a handpicked set of real tools
-    this script needs -- never a whole real directory. Directory-based
-    exclusion (e.g. "just use /bin:/usr/bin, that's never where Homebrew
-    puts things") is not portable: on Ubuntu CI runners `docker` lives at
-    /usr/bin/docker (apt-installed), so excluding Homebrew's dirs doesn't
-    exclude it there -- a real failure this found on GitHub Actions after
-    passing locally on macOS. Symlinking exactly the tools needed, by
-    name, is the only way to guarantee something NOT in that list (docker,
-    brew, pg_isready, pgrep) is never resolvable regardless of platform."""
-    minimal = tmp_path / "minimal-path"
-    minimal.mkdir(exist_ok=True)
-    for tool in _CORE_TOOLS:
-        real = shutil.which(tool)
-        if real and not (minimal / tool).exists():
-            (minimal / tool).symlink_to(real)
-    return minimal
-
-
-def _env_no_docker_anywhere_on_path(tmp_path: Path) -> dict:
-    """discover_docker treats a present-but-failing `docker` as "stopped",
-    not "absent" -- genuinely exercising "absent" requires no `docker`
-    executable findable via PATH at all."""
-    minimal = _minimal_real_path(tmp_path)
-    env = dict(os.environ)
-    env["PATH"] = str(minimal)
-    env["MODOK_HOME"] = str(tmp_path / "dot-modok")
-    return env
-
-
-# @spec DEPLOY-PLATFORM-001 (ADR-0013: litellm's own dependency, not a litellm state)
-def test_discover_litellm_absent_when_docker_not_installed(tmp_path):
-    env = _env_no_docker_anywhere_on_path(tmp_path)
-    result = subprocess.run(
-        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'discover.sh'} && discover_litellm"],
-        env=env,
-        capture_output=True,
-        text=True,
+# @spec DEPLOY-PLATFORM-001
+def test_discover_bifrost_healthy_when_checksum_ok_process_running_and_port_answers(tmp_path):
+    modok_home = tmp_path / "dot-modok"
+    bifrost_dir = modok_home / "bifrost"
+    bifrost_dir.mkdir(parents=True)
+    binary = bifrost_dir / "bifrost-http"
+    binary.write_bytes(b"pretend-binary")
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    result = _discover_bifrost(
+        tmp_path, {"shasum": f"echo '{BIFROST_PINNED_CHECKSUM}  x'", "pgrep": "exit 0", "curl": "exit 0"}
     )
-    assert result.stdout.strip() == "absent modok-managed"
+    assert result == "healthy modok-managed"
 
 
-# @spec DEPLOY-PLATFORM-011
-def test_discover_litellm_absent_when_container_missing(tmp_path):
-    fakebin = _make_fake_bin(
-        tmp_path,
-        {"docker": "if [[ \"$1\" == 'info' ]]; then exit 0; else exit 1; fi"},
-    )
-    env = dict(os.environ)
-    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
-    env["MODOK_HOME"] = str(tmp_path / "dot-modok")
-    result = subprocess.run(
-        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'discover.sh'} && discover_litellm"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert result.stdout.strip() == "absent modok-managed"
+# ---------------------------------------------------------------------------
+# Binary download + checksum verification (supersedes config lint -- there
+# is no YAML config to lint any more; the equivalent safety property is
+# "never run an unverified binary", checked here instead)
+# ---------------------------------------------------------------------------
 
 
-# @spec DEPLOY-PLATFORM-011
-def test_discover_litellm_image_tag_mismatch_treated_as_absent(tmp_path):
+# @spec DEPLOY-PLATFORM-010 (supersedes the litellm fallbacks/duplicate-model_name lint)
+def test_ensure_bifrost_binary_refuses_mismatched_checksum(tmp_path):
+    modok_home = tmp_path / "dot-modok"
     fakebin = _make_fake_bin(
         tmp_path,
         {
-            "docker": (
-                "if [[ \"$1\" == 'info' ]]; then exit 0; "
-                "elif [[ \"$1 $2\" == 'inspect -f' && \"$3\" == *Config.Image* ]]; then "
-                "echo 'ghcr.io/berriai/litellm-database:v1.112.7'; "  # wrong/old tag
-                "else exit 1; fi"
-            ),
+            "curl": "touch \"${3}\"",  # `-fsSL -o <path> <url>`: $3 is the target path
+            "shasum": "echo 'deadbeef00000000000000000000000000000000000000000000000000000000  x'",
+            "uname": FAKE_UNAME_DARWIN_ARM64,
         },
     )
     env = dict(os.environ)
     env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
-    env["MODOK_HOME"] = str(tmp_path / "dot-modok")
+    env["MODOK_HOME"] = str(modok_home)
     result = subprocess.run(
-        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'discover.sh'} && discover_litellm"],
+        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'bifrost.sh'} && ensure_bifrost_binary"],
         env=env,
         capture_output=True,
         text=True,
     )
-    assert result.stdout.strip() == "absent modok-managed"
-
-
-# ---------------------------------------------------------------------------
-# Config lint (DEPLOY-PLATFORM-010)
-# ---------------------------------------------------------------------------
-
-
-def _lint(tmp_path: Path, body: str) -> subprocess.CompletedProcess:
-    cfg = tmp_path / "config.yaml"
-    cfg.write_text(body)
-    return subprocess.run(
-        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'litellm_config.sh'} && lint_litellm_config {cfg}"],
-        capture_output=True,
-        text=True,
-    )
-
-
-# @spec DEPLOY-PLATFORM-010
-def test_lint_rejects_config_with_fallbacks_block(tmp_path):
-    result = _lint(
-        tmp_path,
-        "model_list:\n  - model_name: a\nfallbacks:\n  - a: [b]\ngeneral_settings:\n  turn_off_message_logging: true\n",
-    )
     assert result.returncode != 0
-    assert "fallbacks" in result.stderr
+    assert "checksum" in result.stderr
+    assert not (modok_home / "bifrost" / "bifrost-http").exists()
 
 
-# @spec DEPLOY-PLATFORM-010
-def test_lint_rejects_duplicated_model_name(tmp_path):
-    result = _lint(
+# @spec DEPLOY-PLATFORM-001
+def test_ensure_bifrost_binary_installs_on_matching_checksum(tmp_path):
+    modok_home = tmp_path / "dot-modok"
+    fakebin = _make_fake_bin(
         tmp_path,
-        "model_list:\n  - model_name: a\n  - model_name: a\ngeneral_settings:\n  turn_off_message_logging: true\n",
+        {
+            "curl": "touch \"${3}\"",
+            "shasum": f"echo '{BIFROST_PINNED_CHECKSUM}  x'",
+            "uname": FAKE_UNAME_DARWIN_ARM64,
+        },
     )
-    assert result.returncode != 0
-    assert "reuses model_name" in result.stderr
-
-
-# @spec DEPLOY-PLATFORM-010 (docs/adr/0012: logging off by default)
-def test_lint_rejects_missing_turn_off_message_logging(tmp_path):
-    result = _lint(tmp_path, "model_list:\n  - model_name: a\ngeneral_settings:\n  foo: bar\n")
-    assert result.returncode != 0
-    assert "turn_off_message_logging" in result.stderr
-
-
-# @spec DEPLOY-PLATFORM-010
-def test_lint_accepts_clean_rendered_config(tmp_path):
-    result = _lint(
-        tmp_path,
-        "model_list:\n  - model_name: oMLX\ngeneral_settings:\n  turn_off_message_logging: true\n",
-    )
-    assert result.returncode == 0
-
-
-# ---------------------------------------------------------------------------
-# Config rendering reaches the host, not the container, for oMLX/Postgres
-# ---------------------------------------------------------------------------
-
-
-# @spec DEPLOY-PLATFORM-001 (ADR-0013: containerized LiteLLM needs host.docker.internal, not 127.0.0.1)
-def test_render_config_uses_host_docker_internal_when_asked(tmp_path):
-    out = tmp_path / "config.yaml"
+    env = dict(os.environ)
+    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
+    env["MODOK_HOME"] = str(modok_home)
     result = subprocess.run(
-        [
-            "bash", "-c",
-            f"source {OPS_DIR / 'lib' / 'litellm_config.sh'} && render_litellm_config "
-            f"{out} http://host.docker.internal:10240/v1 Qwen3.8-27B-4bit mk123 "
-            f"postgresql://u:p@host.docker.internal:5432/db",
-        ],
+        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'bifrost.sh'} && ensure_bifrost_binary"],
+        env=env,
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stderr
-    text = out.read_text()
-    assert "host.docker.internal" in text
-    assert "127.0.0.1" not in text
+    binary = modok_home / "bifrost" / "bifrost-http"
+    assert binary.exists()
+    assert os.access(binary, os.X_OK)
+
+
+# @spec DEPLOY-PLATFORM-001
+def test_ensure_bifrost_binary_skips_download_when_already_correct(tmp_path):
+    modok_home = tmp_path / "dot-modok"
+    bifrost_dir = modok_home / "bifrost"
+    bifrost_dir.mkdir(parents=True)
+    binary = bifrost_dir / "bifrost-http"
+    binary.write_bytes(b"already-here")
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+
+    downloaded_marker = tmp_path / "downloaded"
+    fakebin = _make_fake_bin(
+        tmp_path,
+        {
+            "curl": f"touch {downloaded_marker}",
+            "shasum": f"echo '{BIFROST_PINNED_CHECKSUM}  x'",
+            "uname": FAKE_UNAME_DARWIN_ARM64,
+        },
+    )
+    env = dict(os.environ)
+    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
+    env["MODOK_HOME"] = str(modok_home)
+    result = subprocess.run(
+        ["bash", "-c", f"source {OPS_DIR / 'lib' / 'bifrost.sh'} && ensure_bifrost_binary"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not downloaded_marker.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -332,25 +303,23 @@ def test_install_plan_makes_no_filesystem_changes(tmp_path):
 
 
 # @spec DEPLOY-PLATFORM-005
-def test_stop_plan_reports_external_would_not_stop(tmp_path):
+def test_stop_plan_reports_modok_managed_bifrost_would_stop_when_healthy(tmp_path):
+    env = _env_everything_absent(tmp_path)
+    modok_home_dir = Path(env["MODOK_HOME"]) / "bifrost"
+    modok_home_dir.mkdir(parents=True)
+    binary = modok_home_dir / "bifrost-http"
+    binary.write_bytes(b"pretend-binary")
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
     fakebin = _make_fake_bin(
         tmp_path,
-        {
-            "brew": "echo 'postgresql@17 17.12'",
-            "pg_isready": "exit 0",
-            "curl": "exit 1",
-            "pgrep": "exit 1",
-            "docker": "exit 1",
-        },
+        {"shasum": f"echo '{BIFROST_PINNED_CHECKSUM}  x'", "pgrep": "exit 0", "curl": "exit 0"},
     )
-    env = dict(os.environ)
-    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
-    env["MODOK_HOME"] = str(tmp_path / "dot-modok")
+    env["PATH"] = f"{fakebin}:{env['PATH']}"
 
     result = _run(["stop", "--plan"], env)
 
     assert result.returncode == 0
-    assert "externally-managed -- would NOT stop" in result.stdout
+    assert "bifrost: MODOK-managed and running -- would stop" in result.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -374,86 +343,25 @@ def test_install_plan_never_touches_pre_existing_quine_jar(tmp_path):
     assert before_hash == after_hash
 
 
-# @spec DEPLOY-PLATFORM-006 (start is the asymmetric exception -- not withheld)
-def test_start_is_permitted_for_stopped_externally_managed_postgres(tmp_path):
-    marker = tmp_path / "started"
-    fakebin = _make_fake_bin(
-        tmp_path,
-        {
-            "brew": (
-                f"if [[ \"$1\" == 'services' && \"$2\" == 'start' ]]; then touch {marker}; "
-                "elif [[ \"$1\" == 'list' ]]; then echo 'postgresql@17 17.12'; fi"
-            ),
-            "pg_isready": "exit 1",
-            "curl": "exit 1",
-            "pgrep": "exit 1",
-            "docker": "exit 1",  # isolate from whatever docker this real host actually has
-        },
-    )
-    env = dict(os.environ)
-    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
-    env["MODOK_HOME"] = str(tmp_path / "dot-modok")
-
-    result = _run(["start"], env)
-
-    assert result.returncode == 0
-    assert marker.exists()  # brew services start WAS called despite external ownership
-
-
 # @spec DEPLOY-PLATFORM-001 (regression: step log directory must exist before first write)
 def test_install_real_run_does_not_fail_on_fresh_modok_home(tmp_path):
+    env = _env_everything_absent(tmp_path)
     fakebin = _make_fake_bin(
         tmp_path,
         {
-            "brew": "if [[ \"$1\" == 'install' ]]; then exit 0; elif [[ \"$1\" == 'services' ]]; then exit 0; else exit 1; fi",
-            "pg_isready": "exit 1",
-            "pgrep": "exit 1",
-            "curl": "exit 1",
-            "docker": "exit 1",  # Docker unavailable: credentials/config still provisioned
-            "createuser": "exit 0",
-            "createdb": "exit 0",
+            "curl": "touch \"${3}\"",
+            "shasum": f"echo '{BIFROST_PINNED_CHECKSUM}  x'",
+            "uname": FAKE_UNAME_DARWIN_ARM64,
         },
     )
-    env = dict(os.environ)
-    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
-    env["MODOK_HOME"] = str(tmp_path / "dot-modok")
+    env["PATH"] = f"{fakebin}:{env['PATH']}"
 
     result = _run(["install"], env)
 
     assert result.returncode == 0, result.stderr
-    assert (Path(env["MODOK_HOME"]) / "litellm" / "master.key").exists()
-    assert (Path(env["MODOK_HOME"]) / "litellm" / "config.yaml").exists()
-    assert "Docker is not installed/running" in result.stdout
-
-
-# @spec DEPLOY-PLATFORM-001 (ADR-0013: pulls the pinned image when docker is healthy)
-def test_install_pulls_pinned_image_when_docker_is_healthy(tmp_path):
-    pulled = tmp_path / "pulled"
-    fakebin = _make_fake_bin(
-        tmp_path,
-        {
-            "brew": "if [[ \"$1\" == 'install' ]]; then exit 0; elif [[ \"$1\" == 'services' ]]; then exit 0; else exit 1; fi",
-            "pg_isready": "exit 1",
-            "pgrep": "exit 1",
-            "curl": "exit 1",
-            "createuser": "exit 0",
-            "createdb": "exit 0",
-            "docker": (
-                "if [[ \"$1\" == 'info' ]]; then exit 0; "
-                f"elif [[ \"$1\" == 'pull' ]]; then touch {pulled}; "
-                "elif [[ \"$1 $2\" == 'inspect -f' ]]; then exit 1; "
-                "else exit 1; fi"
-            ),
-        },
-    )
-    env = dict(os.environ)
-    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
-    env["MODOK_HOME"] = str(tmp_path / "dot-modok")
-
-    result = _run(["install"], env)
-
-    assert result.returncode == 0, result.stderr
-    assert pulled.exists()
+    assert (Path(env["MODOK_HOME"]) / "bifrost" / "bifrost-http").exists()
+    assert (Path(env["MODOK_HOME"]) / "bifrost" / "setup.token").exists()
+    assert Path(env["MODOK_BIFROST_PLIST_PATH"]).exists()
 
 
 # @spec DEPLOY-PLATFORM-001 (regression: macOS's bundled /bin/bash 3.2 can't parse this script at all)
@@ -463,13 +371,13 @@ def test_installer_reexecs_under_capable_bash_when_invoked_with_old_bash(tmp_pat
     # interpreter -- and confirm the script re-execs itself under a
     # capable one (found by absolute path, not PATH) rather than failing
     # with a bash-3.2 parse error partway through.
-    env = _env_no_docker_anywhere_on_path(tmp_path)
+    env = _env_everything_absent(tmp_path)
     result = subprocess.run(
         ["/bin/bash", str(INSTALLER), "health"], env=env, capture_output=True, text=True, timeout=30
     )
     assert result.returncode == 0, result.stderr
     assert "unexpected EOF" not in result.stderr
-    assert "docker is not installed" in result.stdout
+    assert "bifrost" in result.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -482,13 +390,13 @@ def test_health_reports_ownership_for_every_component(tmp_path):
     env = _env_everything_absent(tmp_path)
     result = _run(["health"], env)
     assert result.returncode == 0
-    for name in ("modok", "controller", "quine", "omlx", "postgres", "litellm"):
+    for name in ("modok", "controller", "quine", "omlx", "bifrost"):
         assert name in result.stdout
 
 
-# @spec DEPLOY-PLATFORM-007 (ADR-0013: Docker's own state is surfaced as a litellm dependency note)
-def test_health_notes_when_docker_is_not_available(tmp_path):
-    env = _env_no_docker_anywhere_on_path(tmp_path)
+# @spec DEPLOY-PLATFORM-007 (CTRL-PROP-018: a healthy process is explicitly not proof of working budget enforcement)
+def test_health_notes_budget_check_is_separate_from_process_health(tmp_path):
+    env = _env_everything_absent(tmp_path)
     result = _run(["health"], env)
     assert result.returncode == 0
-    assert "docker is not installed" in result.stdout
+    assert "NOT itself proof budget enforcement works" in result.stdout

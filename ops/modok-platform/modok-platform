@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Unified install/lifecycle entry point for the whole MODOK platform (M4D):
-# MODOK, the controller, Quine, oMLX, PostgreSQL, LiteLLM. See
-# docs/llds/modok-platform-deployment.md and docs/modok-platform-runbook.md.
+# Unified install/lifecycle entry point for the whole MODOK platform.
+# Five components (M4D-R; was six under M4D): MODOK, the controller, Quine,
+# oMLX, Bifrost. PostgreSQL and Docker are no longer platform dependencies --
+# Bifrost's own embedded SQLite replaces Postgres, and its native binary
+# replaces LiteLLM's container. See docs/llds/modok-platform-deployment.md,
+# docs/modok-platform-runbook.md, and docs/adr/0014 (supersedes 0012/0013).
 #
 # The one rule every verb follows: discover real state before acting.
 # Never install something present, never restart something healthy, never
@@ -32,16 +35,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck source=ops/modok-platform/lib/discover.sh
 source "$SCRIPT_DIR/lib/discover.sh"
-# shellcheck source=ops/modok-platform/lib/credentials.sh
-source "$SCRIPT_DIR/lib/credentials.sh"
-# shellcheck source=ops/modok-platform/lib/litellm_config.sh
-source "$SCRIPT_DIR/lib/litellm_config.sh"
+# shellcheck source=ops/modok-platform/lib/bifrost.sh
+source "$SCRIPT_DIR/lib/bifrost.sh"
 
-LITELLM_DIR="$MODOK_HOME/litellm"
-STEP_LOG="$LITELLM_DIR/.install-steps"
-PG_MARKER="$MODOK_HOME/postgres/.modok-managed"
-PG_DB_NAME="litellm_accounting"
-PG_PASS_FILE="$MODOK_HOME/postgres/litellm_db.pass"
+STEP_LOG="$BIFROST_DIR/.install-steps"
+# Overridable so tests never write to the real, per-user LaunchAgents
+# directory (a real finding made while manually verifying this script: an
+# un-overridden path wrote a real file to this laptop's actual
+# ~/Library/LaunchAgents during a "fake home" smoke test).
+PLIST_PATH="${MODOK_BIFROST_PLIST_PATH:-$HOME/Library/LaunchAgents/io.modok.bifrost.plist}"
+TEMPLATES_DIR="$SCRIPT_DIR/templates"
 
 VERB="${1:-}"
 PLAN_ONLY=0
@@ -50,6 +53,16 @@ for arg in "$@"; do
 done
 
 log_step() { echo "$1" >> "$STEP_LOG"; }
+
+render_bifrost_plist() {
+  mkdir -p "$(dirname "$PLIST_PATH")"
+  sed \
+    -e "s|__BIFROST_BINARY__|$BIFROST_BINARY|g" \
+    -e "s|__BIFROST_DIR__|$BIFROST_DIR|g" \
+    -e "s|__BIFROST_PORT__|$BIFROST_PORT|g" \
+    -e "s|__SETUP_TOKEN__|$(cat "$(setup_token_path)")|g" \
+    "$TEMPLATES_DIR/io.modok.bifrost.plist.template" > "$PLIST_PATH"
+}
 
 # ---------------------------------------------------------------------
 # health / discovery (shared by --plan and `health`)
@@ -64,11 +77,11 @@ print_discovery() {
 
 cmd_health() {
   print_discovery
-  litellm_docker_dependency_note
   echo
-  echo "budget check (two-stage, DEPLOY-PLATFORM-010 context): see docs/adr/0012 --"
-  echo "a healthy LiteLLM process above is NOT itself proof budget enforcement works;"
-  echo "that is verified by the gateway's own _check_litellm_budget_available (src/modok/llm/gateway.py)."
+  echo "budget check (CTRL-PROP-018 context, docs/adr/0014): a healthy Bifrost"
+  echo "process above is NOT itself proof budget enforcement works; that is"
+  echo "verified by the gateway's own _check_bifrost_budget_available (src/modok/llm/gateway.py),"
+  echo "which queries Bifrost's real virtual-key quota data, never /health alone."
 }
 
 # ---------------------------------------------------------------------
@@ -98,7 +111,7 @@ cmd_install() {
     return 0
   fi
 
-  mkdir -p "$LITELLM_DIR"
+  mkdir -p "$BIFROST_DIR"
   : > "$STEP_LOG"
 
   read -r modok_state _ <<<"$(discover_modok "$REPO_ROOT")"
@@ -135,116 +148,24 @@ cmd_install() {
     echo "omlx: $omlx_state -- see docs/setup.md Step 5 Option B (not re-automated here)"
   fi
 
-  read -r pg_state pg_owner <<<"$(discover_postgres | awk '{print $1, $2}')"
-  if [[ "$pg_state" == "absent" ]]; then
-    brew install "$POSTGRES_FORMULA" >/dev/null
-    brew services start "$POSTGRES_FORMULA" >/dev/null
-    mkdir -p "$(dirname "$PG_MARKER")"
-    touch "$PG_MARKER"
-    log_step "postgres-install"
-  elif [[ "$pg_state" == "stopped" && "$pg_owner" == "modok-managed" ]]; then
-    brew services start "$POSTGRES_FORMULA" >/dev/null
-    log_step "postgres-start"
+  read -r bifrost_state _ <<<"$(discover_bifrost | awk '{print $1, $2}')"
+  if [[ "$bifrost_state" == "absent" ]]; then
+    ensure_bifrost_binary
+    log_step "bifrost-binary"
   else
-    echo "postgres: $pg_state ($pg_owner) -- left alone"
+    echo "bifrost: $bifrost_state -- binary left alone"
   fi
 
-  if [[ ! -f "$PG_PASS_FILE" ]]; then
-    mkdir -p "$(dirname "$PG_PASS_FILE")"
-    umask 077
-    openssl rand -hex 24 > "$PG_PASS_FILE"
-    chmod 600 "$PG_PASS_FILE"
-  fi
-  # Idempotent on the ROLE/DB's actual existence, not on the password
-  # file's -- a prior run can have written the password file but failed
-  # to actually create the role (e.g. a race with Postgres still coming
-  # up right after `brew services start`), and the password file's mere
-  # presence must never be mistaken for "already provisioned" in that case.
-  local role_exists db_exists
-  role_exists="$(psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='litellm_modok'" postgres 2>/dev/null || true)"
-  if [[ "$role_exists" != "1" ]]; then
-    createuser -s litellm_modok
-  fi
-  db_exists="$(psql -tAc "SELECT 1 FROM pg_database WHERE datname='${PG_DB_NAME}'" postgres 2>/dev/null || true)"
-  if [[ "$db_exists" != "1" ]]; then
-    createdb -O litellm_modok "$PG_DB_NAME"
-  fi
-  log_step "postgres-role-db"
-  # ADR-0013: LiteLLM always runs containerized now. From inside the
-  # container, 127.0.0.1 means the container itself -- host.docker.internal
-  # is Docker Desktop for Mac's own DNS name for reaching the host, where
-  # Postgres and oMLX actually listen.
-  local pg_pass database_url
-  pg_pass="$(cat "$PG_PASS_FILE")"
-  database_url="postgresql://litellm_modok:${pg_pass}@host.docker.internal:5432/${PG_DB_NAME}"
+  # Credential provisioning needs no running Bifrost process -- only the
+  # provider/virtual-key API calls below do. Provisioning the setup token
+  # regardless means 'start' has everything it needs the moment the
+  # process comes up, matching M4D's same "provision ahead of the
+  # process" pattern for LiteLLM's master key.
+  ensure_setup_token
+  log_step "bifrost-setup-token"
 
-  # Credential/config provisioning needs no docker daemon -- only the
-  # image pull and the eventual container do. Provisioning them
-  # regardless means 'start' has everything it needs the moment Docker
-  # becomes available, even if install ran before it was.
-  ensure_master_key
-  log_step "litellm-master-key"
-
-  # Discover the real, already-configured oMLX endpoint/model/key from
-  # MODOK's own ~/.modok/config.toml rather than guessing a default --
-  # a guessed port (10240) was wrong on this laptop (the real oMLX server
-  # listens on 8000), a real finding from M4D verification. Falls back to
-  # MODOK_OMLX_* env var overrides, then a last-resort guess, only when
-  # config.toml doesn't exist yet (a genuinely fresh install).
-  local omlx_endpoint omlx_model omlx_api_key
-  omlx_endpoint="${MODOK_OMLX_ENDPOINT:-}"
-  omlx_model="${MODOK_OMLX_MODEL:-}"
-  omlx_api_key="${MODOK_OMLX_API_KEY:-}"
-  if [[ -z "$omlx_endpoint" && -f "$MODOK_HOME/config.toml" ]]; then
-    local discovered
-    discovered="$(python3 - "$MODOK_HOME/config.toml" <<'PYEOF'
-import sys, tomllib
-with open(sys.argv[1], "rb") as f:
-    cfg = tomllib.load(f)
-candidates = [
-    b for b in cfg.get("llm", {}).get("backends", [])
-    if b.get("protocol") == "openai" and b.get("accounting") != "litellm"
-]
-# Prefer the entry tagged for the worker role (M4.2's deterministic
-# routing target) over whichever happens to be listed first.
-candidates.sort(key=lambda b: 0 if b.get("role") == "worker" else 1)
-if candidates:
-    b = candidates[0]
-    host_port = b.get("endpoint", "").replace("127.0.0.1", "host.docker.internal").replace("localhost", "host.docker.internal")
-    print(f"{host_port}\t{b.get('model', '')}\t{b.get('api_key', '')}")
-PYEOF
-)"
-    if [[ -n "$discovered" ]]; then
-      IFS=$'\t' read -r omlx_endpoint omlx_model_discovered omlx_api_key <<<"$discovered"
-      [[ -z "$omlx_model" ]] && omlx_model="$omlx_model_discovered"
-    fi
-  fi
-  omlx_endpoint="${omlx_endpoint:-http://host.docker.internal:8000/v1}"
-  omlx_model="${omlx_model:-Qwen3.8-27B-4bit}"
-
-  mkdir -p "$LITELLM_DIR"
-  render_litellm_config \
-    "$LITELLM_DIR/config.yaml" \
-    "$omlx_endpoint" \
-    "$omlx_model" \
-    "$(cat "$(master_key_path)")" \
-    "$database_url" \
-    "$omlx_api_key"
-  lint_litellm_config "$LITELLM_DIR/config.yaml"
-  log_step "litellm-config"
-
-  local docker_state; docker_state="$(discover_docker)"
-  if [[ "$docker_state" != "healthy" ]]; then
-    echo "litellm: Docker is not installed/running -- credentials/config are ready; image pull deferred until Docker is available (see docs/adr/0013). Run 'brew install --cask docker', launch it once, then re-run install or start."
-  else
-    read -r litellm_state _ <<<"$(discover_litellm | awk '{print $1, $2}')"
-    if [[ "$litellm_state" == "absent" ]]; then
-      docker pull "${LITELLM_IMAGE}@${LITELLM_PINNED_DIGEST}" >/dev/null
-      log_step "litellm-pull"
-    else
-      echo "litellm: $litellm_state -- left alone"
-    fi
-  fi
+  render_bifrost_plist
+  log_step "bifrost-plist"
 
   echo "install complete. Run 'modok-platform start' to start MODOK-managed components that aren't running."
 }
@@ -260,48 +181,40 @@ cmd_start() {
     done
     return 0
   fi
-  # Starting a stopped externally-managed Postgres is allowed -- only
-  # stop/upgrade are withheld from components MODOK doesn't own
-  # (DEPLOY-PLATFORM-006). Starting someone else's already-installed
-  # service back up is far less consequential than stopping or
-  # upgrading it, and MODOK can't reach its own database inside it
-  # otherwise.
-  read -r pg_state _ <<<"$(discover_postgres | awk '{print $1, $2}')"
-  if [[ "$pg_state" != "healthy" ]]; then
-    brew services start "$POSTGRES_FORMULA" >/dev/null
+  read -r bifrost_state _ <<<"$(discover_bifrost | awk '{print $1, $2}')"
+  if [[ "$bifrost_state" != "healthy" ]]; then
+    if [[ ! -f "$PLIST_PATH" ]]; then
+      render_bifrost_plist
+    fi
+    launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true
+    launchctl load "$PLIST_PATH" >/dev/null 2>&1
   fi
-  local docker_state; docker_state="$(discover_docker)"
-  if [[ "$docker_state" != "healthy" ]]; then
-    echo "litellm: Docker is not installed/running -- cannot start (see docs/adr/0013)"
-  else
-    read -r litellm_state _ <<<"$(discover_litellm | awk '{print $1, $2}')"
-    if [[ "$litellm_state" == "stopped" ]]; then
-      # Container exists (right image tag) but isn't running -- start it,
-      # don't recreate it.
-      lint_litellm_config "$LITELLM_DIR/config.yaml"
-      docker start "$LITELLM_CONTAINER_NAME" >/dev/null
-    elif [[ "$litellm_state" == "absent" ]]; then
-      # No container yet at the pinned image -- create and run it.
-      lint_litellm_config "$LITELLM_DIR/config.yaml"
-      docker rm -f "$LITELLM_CONTAINER_NAME" >/dev/null 2>&1 || true
-      docker run -d --name "$LITELLM_CONTAINER_NAME" \
-        -p "127.0.0.1:${LITELLM_PORT}:4000" \
-        -v "$LITELLM_DIR/config.yaml:/app/config.yaml:ro" \
-        "${LITELLM_IMAGE}@${LITELLM_PINNED_DIGEST}" \
-        --config /app/config.yaml --port 4000 >/dev/null
-    fi
-    if [[ "$litellm_state" != "healthy" ]]; then
-      sleep 2
-      if ! curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$LITELLM_PORT/health/liveliness" 2>/dev/null; then
-        ensure_scoped_key "http://127.0.0.1:$LITELLM_PORT" || true
-      fi
-    fi
+  # Real finding (manual verification): right after a stop+start cycle,
+  # `pgrep -f bifrost-http` can still match the old process for a moment
+  # while the new one is still coming up, so a single immediately-after
+  # health check can read stale "healthy" before the port is actually
+  # ready. Poll briefly rather than trust one read two statements apart.
+  local attempts_remaining=5
+  while [[ "$attempts_remaining" -gt 0 ]]; do
+    read -r bifrost_state _ <<<"$(discover_bifrost | awk '{print $1, $2}')"
+    [[ "$bifrost_state" == "healthy" ]] && break
+    sleep 1
+    attempts_remaining=$((attempts_remaining - 1))
+  done
+  if [[ "$bifrost_state" == "healthy" ]]; then
+    local endpoint="http://127.0.0.1:$BIFROST_PORT"
+    local setup_token; setup_token="$(cat "$(setup_token_path)")"
+    ensure_providers "$endpoint" "$setup_token" || true
+    ensure_virtual_key "$endpoint" "$setup_token" || true
   fi
   echo "start complete."
 }
 
 cmd_stop() {
-  # DEPLOY-PLATFORM-006: never stop an externally-managed component.
+  # DEPLOY-PLATFORM-006: never stop an externally-managed component. Every
+  # component this platform now depends on is MODOK-managed (no external
+  # Postgres/Docker dependency left after M4D-R), but the ownership check
+  # stays in place -- a future component could still be externally-managed.
   if [[ "$PLAN_ONLY" -eq 1 ]]; then
     discover_all "$REPO_ROOT" | while read -r name state ownership; do
       if [[ "$ownership" == "external" ]]; then
@@ -312,15 +225,9 @@ cmd_stop() {
     done
     return 0
   fi
-  read -r litellm_state _ <<<"$(discover_litellm | awk '{print $1, $2}')"
-  if [[ "$litellm_state" == "healthy" ]]; then
-    docker stop "$LITELLM_CONTAINER_NAME" >/dev/null 2>&1 || true
-  fi
-  read -r pg_state pg_owner <<<"$(discover_postgres | awk '{print $1, $2}')"
-  if [[ "$pg_state" == "healthy" && "$pg_owner" == "modok-managed" ]]; then
-    brew services stop "$POSTGRES_FORMULA" >/dev/null
-  elif [[ "$pg_owner" == "external" ]]; then
-    echo "postgres: externally-managed -- not stopped"
+  read -r bifrost_state _ <<<"$(discover_bifrost | awk '{print $1, $2}')"
+  if [[ "$bifrost_state" == "healthy" ]]; then
+    launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true
   fi
   echo "stop complete (MODOK-managed components only)."
 }
@@ -331,18 +238,15 @@ cmd_stop() {
 
 cmd_upgrade() {
   echo "=== pinned-version validation (re-run, not one-time) ==="
-  echo "litellm pin: $LITELLM_PINNED_VERSION -- $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "postgres formula: $POSTGRES_FORMULA -- $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "bifrost pin: $BIFROST_PINNED_VERSION -- $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if [[ "$PLAN_ONLY" -eq 1 ]]; then
-    echo "--plan: would re-check advisories for both pins; would upgrade only MODOK-managed components found stale."
+    echo "--plan: would re-check advisories for the pin; would upgrade only a MODOK-managed binary found stale."
     return 0
   fi
-  read -r litellm_state litellm_owner <<<"$(discover_litellm | awk '{print $1, $2}')"
-  if [[ "$litellm_owner" == "modok-managed" && "$litellm_state" == "absent" ]]; then
-    if [[ "$(discover_docker)" == "healthy" ]]; then
-      docker pull "${LITELLM_IMAGE}@${LITELLM_PINNED_DIGEST}" >/dev/null
-      echo "litellm: pulled pinned image ${LITELLM_IMAGE}:${LITELLM_PINNED_VERSION}"
-    fi
+  read -r bifrost_state _ <<<"$(discover_bifrost | awk '{print $1, $2}')"
+  if [[ "$bifrost_state" == "absent" ]]; then
+    ensure_bifrost_binary
+    echo "bifrost: re-downloaded pinned binary $BIFROST_PINNED_VERSION"
   fi
   echo "upgrade complete."
 }
@@ -354,16 +258,12 @@ cmd_upgrade() {
 cmd_backup() {
   local ts backup_dir
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
-  backup_dir="$MODOK_HOME/backups/litellm-$ts"
+  backup_dir="$MODOK_HOME/backups/bifrost-$ts"
   mkdir -p "$backup_dir"
-  local pg_pass
-  pg_pass="$(cat "$PG_PASS_FILE" 2>/dev/null || echo "")"
-  if [[ -n "$pg_pass" ]]; then
-    PGPASSWORD="$pg_pass" pg_dump -h 127.0.0.1 -U litellm_modok "$PG_DB_NAME" > "$backup_dir/litellm.sql" 2>/dev/null || true
-  fi
-  cp -p "$LITELLM_DIR"/*.key "$backup_dir/" 2>/dev/null || true
-  cp -p "$LITELLM_DIR/config.yaml" "$backup_dir/" 2>/dev/null || true
-  echo "backup id: litellm-$ts"
+  cp -p "$BIFROST_DIR"/*.db "$backup_dir/" 2>/dev/null || true
+  cp -p "$BIFROST_DIR"/*.token "$backup_dir/" 2>/dev/null || true
+  cp -p "$BIFROST_DIR"/*.key "$backup_dir/" 2>/dev/null || true
+  echo "backup id: bifrost-$ts"
   echo "backup written to $backup_dir"
 }
 
@@ -384,15 +284,11 @@ cmd_restore() {
     echo "no such backup: $from" >&2
     return 1
   fi
-  launchctl unload "$HOME/Library/LaunchAgents/io.modok.litellm.plist" 2>/dev/null || true
-  local pg_pass
-  pg_pass="$(cat "$PG_PASS_FILE" 2>/dev/null || echo "")"
-  if [[ -f "$backup_dir/litellm.sql" && -n "$pg_pass" ]]; then
-    PGPASSWORD="$pg_pass" psql -h 127.0.0.1 -U litellm_modok -d "$PG_DB_NAME" -f "$backup_dir/litellm.sql" >/dev/null 2>&1 || true
-  fi
-  cp -p "$backup_dir"/*.key "$LITELLM_DIR/" 2>/dev/null || true
-  cp -p "$backup_dir/config.yaml" "$LITELLM_DIR/" 2>/dev/null || true
-  launchctl load "$HOME/Library/LaunchAgents/io.modok.litellm.plist" 2>/dev/null || true
+  launchctl unload "$PLIST_PATH" 2>/dev/null || true
+  cp -p "$backup_dir"/*.db "$BIFROST_DIR/" 2>/dev/null || true
+  cp -p "$backup_dir"/*.token "$BIFROST_DIR/" 2>/dev/null || true
+  cp -p "$backup_dir"/*.key "$BIFROST_DIR/" 2>/dev/null || true
+  launchctl load "$PLIST_PATH" 2>/dev/null || true
   echo "restore from $from complete."
 }
 
@@ -408,12 +304,9 @@ cmd_rollback() {
   fi
   tac "$STEP_LOG" 2>/dev/null || tail -r "$STEP_LOG" 2>/dev/null | while read -r step; do
     case "$step" in
-      litellm-config) rm -f "$LITELLM_DIR/config.yaml" ;;
-      litellm-master-key) : ;;  # credentials are never destroyed by rollback
-      litellm-pull) docker rmi "${LITELLM_IMAGE}@${LITELLM_PINNED_DIGEST}" >/dev/null 2>&1 || true ;;
-      postgres-role-db) dropdb "$PG_DB_NAME" >/dev/null 2>&1 || true; dropuser litellm_modok >/dev/null 2>&1 || true ;;
-      postgres-install) brew services stop "$POSTGRES_FORMULA" >/dev/null 2>&1 || true ;;
-      postgres-start) brew services stop "$POSTGRES_FORMULA" >/dev/null 2>&1 || true ;;
+      bifrost-plist) launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true; rm -f "$PLIST_PATH" ;;
+      bifrost-setup-token) : ;;  # credentials are never destroyed by rollback
+      bifrost-binary) rm -f "$BIFROST_BINARY" ;;
       modok|controller) : ;;  # venvs left in place; re-running install is cheap and idempotent
     esac
     echo "rolled back: $step"

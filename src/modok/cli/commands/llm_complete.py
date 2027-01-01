@@ -37,10 +37,10 @@ from modok.llm.models import CorrelationIds
 @click.option("--temperature", type=float, default=None)
 @click.option("--timeout", "timeout_seconds", type=float, default=None)
 @click.option("--max-retries", type=int, default=None)
-@click.option("--project-slug", default=None, help="M4D: correlation identifier, LiteLLM-accounted backends only.")
-@click.option("--ticket-id", default=None, help="M4D: correlation identifier (the GitHub issue).")
-@click.option("--run-id", default=None, help="M4D: correlation identifier.")
-@click.option("--retry-count", type=int, default=None, help="M4D: correlation identifier (attempt number).")
+@click.option("--project-slug", default=None, help="Correlation identifier, accounting=\"bifrost\" backends only.")
+@click.option("--ticket-id", default=None, help="Correlation identifier (the GitHub issue).")
+@click.option("--run-id", default=None, help="Correlation identifier.")
+@click.option("--retry-count", type=int, default=None, help="Correlation identifier (attempt number).")
 def llm_complete_cmd(
     backend_name: str,
     input_file: Path,

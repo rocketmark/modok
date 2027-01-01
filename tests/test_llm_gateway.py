@@ -2600,13 +2600,27 @@ async def test_complete_defaults_timeout_and_retries_from_config():
 
 
 # ---------------------------------------------------------------------------
-# M4D: LiteLLM backend, no-substitution guard, fail-closed budget check,
-# correlation forwarding. See docs/llds/llm-gateway.md "LiteLLM Backend &
-# Accounting Correlation (M4D)" and docs/specs/llm-gateway.md LLM-LITELLM-*.
+# M4D-R: Bifrost backend, no-substitution guard, fail-closed budget check,
+# correlation forwarding. Supersedes M4D's LiteLLM backend (ADR-0014,
+# superseding ADR-0012). See docs/llds/llm-gateway.md "Bifrost Backend &
+# Accounting Correlation (M4D-R)" and docs/specs/llm-gateway.md LLM-BIFROST-*.
 # ---------------------------------------------------------------------------
 
 
+def _bifrost_backend(endpoint: str = "http://127.0.0.1:8080", model: str = "omlx/mock-model", api_key: str = "sk-bf-scoped") -> dict:
+    return {
+        "name": "bifrost",
+        "protocol": "openai",
+        "endpoint": endpoint,
+        "model": model,
+        "api_key": api_key,
+        "accounting": "bifrost",
+    }
+
+
 def _litellm_backend(endpoint: str = "http://127.0.0.1:4000", model: str = "oMLX", api_key: str = "sk-scoped") -> dict:
+    """The superseded M4D value -- kept only so LLM-BIFROST-002's migration
+    guard has something real to reject."""
     return {
         "name": "litellm",
         "protocol": "openai",
@@ -2632,28 +2646,28 @@ def _fake_response(status_code: int, json_data: dict | None = None) -> MagicMock
     return resp
 
 
-# @spec LLM-LITELLM-001
-def test_resolve_backends_raises_config_error_for_auto_mode_mixing_litellm_backend():
+# @spec LLM-BIFROST-001
+def test_resolve_backends_raises_config_error_for_auto_mode_mixing_bifrost_backend():
     from modok.llm.gateway import _resolve_backends
 
     cfg = make_worker_backends_config(
-        [_litellm_backend(), _openai_backend("http://x", "m")], mode="auto"
+        [_bifrost_backend(), _openai_backend("http://x", "m")], mode="auto"
     )
     with pytest.raises(LLMConfigError):
         _resolve_backends(cfg)
 
 
-# @spec LLM-LITELLM-001
-def test_resolve_backends_allows_single_litellm_backend_regardless_of_mode():
+# @spec LLM-BIFROST-001
+def test_resolve_backends_allows_single_bifrost_backend_regardless_of_mode():
     from modok.llm.gateway import _resolve_backends
 
-    cfg = make_worker_backends_config([_litellm_backend()], mode="auto")
+    cfg = make_worker_backends_config([_bifrost_backend()], mode="auto")
     backends = _resolve_backends(cfg)
-    assert backends[0]["accounting"] == "litellm"
+    assert backends[0]["accounting"] == "bifrost"
 
 
-# @spec LLM-LITELLM-001
-def test_resolve_backends_allows_auto_mode_with_multiple_non_litellm_backends():
+# @spec LLM-BIFROST-001
+def test_resolve_backends_allows_auto_mode_with_multiple_non_bifrost_backends():
     from modok.llm.gateway import _resolve_backends
 
     cfg = make_worker_backends_config(
@@ -2663,10 +2677,32 @@ def test_resolve_backends_allows_auto_mode_with_multiple_non_litellm_backends():
     assert len(backends) == 2
 
 
-# @spec LLM-LITELLM-002, LLM-LITELLM-003
+# @spec LLM-BIFROST-002
+def test_resolve_backends_raises_config_error_for_superseded_litellm_value():
+    from modok.llm.gateway import _resolve_backends
+
+    cfg = make_worker_backends_config([_litellm_backend()], mode="first")
+    with pytest.raises(LLMConfigError, match="no longer supported"):
+        _resolve_backends(cfg)
+
+
+# @spec LLM-BIFROST-002
+def test_resolve_backends_rejects_litellm_value_regardless_of_mode_or_list_size():
+    """Unlike the auto-mode-only no-substitution guard (LLM-BIFROST-001),
+    the litellm-migration guard fires even for a single-entry, mode="first"
+    config -- it's not about escalation, it's about a value that no longer
+    exists."""
+    from modok.llm.gateway import _resolve_backends
+
+    cfg = make_worker_backends_config([_litellm_backend()], mode="first")
+    with pytest.raises(LLMConfigError):
+        _resolve_backends(cfg)
+
+
+# @spec LLM-BIFROST-003, LLM-BIFROST-005
 @pytest.mark.asyncio
-async def test_check_litellm_budget_available_raises_when_spend_check_unreachable():
-    from modok.llm.gateway import _check_litellm_budget_available
+async def test_check_bifrost_budget_available_raises_when_quota_check_unreachable():
+    from modok.llm.gateway import _check_bifrost_budget_available
 
     import httpx as _httpx
 
@@ -2674,134 +2710,155 @@ async def test_check_litellm_budget_available_raises_when_spend_check_unreachabl
     client.get = AsyncMock(side_effect=_httpx.ConnectError("refused"))
     with patch("modok.llm.gateway.httpx.AsyncClient", return_value=client):
         with pytest.raises(LLMBudgetUnavailableError):
-            await _check_litellm_budget_available("http://127.0.0.1:4000", "sk-scoped", 5.0)
+            await _check_bifrost_budget_available("http://127.0.0.1:8080", "sk-bf-scoped", 5.0)
 
 
-# @spec LLM-LITELLM-003
+# @spec LLM-BIFROST-004
 @pytest.mark.asyncio
-async def test_check_litellm_budget_available_raises_when_no_spend_data_even_with_200():
-    from modok.llm.gateway import _check_litellm_budget_available
+async def test_check_bifrost_budget_available_raises_when_budgets_array_is_empty():
+    """Live preflight finding: a virtual key with no budget attached
+    returns the same empty `budgets` array a broken check would -- both
+    must fail closed, never "unlimited, proceed"."""
+    from modok.llm.gateway import _check_bifrost_budget_available
 
     client = _mock_async_client(None)
-    client.get = AsyncMock(return_value=_fake_response(200, {"info": {"key_name": "modok"}}))
+    client.get = AsyncMock(return_value=_fake_response(200, {"budgets": []}))
     with patch("modok.llm.gateway.httpx.AsyncClient", return_value=client):
         with pytest.raises(LLMBudgetUnavailableError):
-            await _check_litellm_budget_available("http://127.0.0.1:4000", "sk-scoped", 5.0)
+            await _check_bifrost_budget_available("http://127.0.0.1:8080", "sk-bf-scoped", 5.0)
 
 
-# @spec LLM-LITELLM-002 (regression: admin API lives at the server root, not under /v1)
+# @spec LLM-BIFROST-003
 @pytest.mark.asyncio
-async def test_check_litellm_budget_available_strips_v1_suffix_from_endpoint():
-    from modok.llm.gateway import _check_litellm_budget_available
+async def test_check_bifrost_budget_available_raises_when_every_budget_exhausted():
+    from modok.llm.gateway import _check_bifrost_budget_available
 
     client = _mock_async_client(None)
-    client.get = AsyncMock(return_value=_fake_response(200, {"info": {"spend": 0.0}}))
+    client.get = AsyncMock(
+        return_value=_fake_response(200, {"budgets": [{"current_usage": 10.0, "max_limit": 10.0}]})
+    )
     with patch("modok.llm.gateway.httpx.AsyncClient", return_value=client):
-        await _check_litellm_budget_available("http://127.0.0.1:4000/v1", "sk-scoped", 5.0)
+        with pytest.raises(LLMBudgetUnavailableError):
+            await _check_bifrost_budget_available("http://127.0.0.1:8080", "sk-bf-scoped", 5.0)
+
+
+# @spec LLM-BIFROST-003 (regression: admin API lives at the server root, not under /v1)
+@pytest.mark.asyncio
+async def test_check_bifrost_budget_available_strips_v1_suffix_from_endpoint():
+    from modok.llm.gateway import _check_bifrost_budget_available
+
+    client = _mock_async_client(None)
+    client.get = AsyncMock(
+        return_value=_fake_response(200, {"budgets": [{"current_usage": 0.0, "max_limit": 10.0}]})
+    )
+    with patch("modok.llm.gateway.httpx.AsyncClient", return_value=client):
+        await _check_bifrost_budget_available("http://127.0.0.1:8080/v1", "sk-bf-scoped", 5.0)
 
     called_url = client.get.call_args.args[0]
-    assert called_url == "http://127.0.0.1:4000/key/info"
+    assert called_url == "http://127.0.0.1:8080/api/governance/virtual-keys/quota"
+    called_headers = client.get.call_args.kwargs["headers"]
+    assert called_headers["x-bf-vk"] == "sk-bf-scoped"
 
 
-# @spec LLM-LITELLM-002
+# @spec LLM-BIFROST-003
 @pytest.mark.asyncio
-async def test_check_litellm_budget_available_passes_with_confirmed_spend_data():
-    from modok.llm.gateway import _check_litellm_budget_available
+async def test_check_bifrost_budget_available_passes_with_confirmed_available_budget():
+    from modok.llm.gateway import _check_bifrost_budget_available
 
     client = _mock_async_client(None)
-    client.get = AsyncMock(return_value=_fake_response(200, {"info": {"spend": 0.0, "max_budget": 10.0}}))
+    client.get = AsyncMock(
+        return_value=_fake_response(200, {"budgets": [{"current_usage": 0.0, "max_limit": 10.0}]})
+    )
     with patch("modok.llm.gateway.httpx.AsyncClient", return_value=client):
-        await _check_litellm_budget_available("http://127.0.0.1:4000", "sk-scoped", 5.0)  # no raise
+        await _check_bifrost_budget_available("http://127.0.0.1:8080", "sk-bf-scoped", 5.0)  # no raise
 
 
-# @spec LLM-LITELLM-002, CTRL-PROP-018
+# @spec LLM-BIFROST-003, CTRL-PROP-018
 @pytest.mark.asyncio
 async def test_complete_raises_budget_unavailable_without_calling_worker_when_check_fails():
     from modok.llm.gateway import complete
 
-    cfg = make_worker_backends_config([_litellm_backend()])
+    cfg = make_worker_backends_config([_bifrost_backend()])
     with patch("modok.llm.gateway._load_config", return_value=cfg):
         with patch(
-            "modok.llm.gateway._check_litellm_budget_available",
+            "modok.llm.gateway._check_bifrost_budget_available",
             new_callable=AsyncMock,
             side_effect=LLMBudgetUnavailableError("unreachable"),
         ):
             with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
                 with pytest.raises(LLMBudgetUnavailableError):
-                    await complete([{"role": "user", "content": "hi"}], backend_name="litellm")
+                    await complete([{"role": "user", "content": "hi"}], backend_name="bifrost")
                 mock_call.assert_not_called()
 
 
-# @spec LLM-LITELLM-003
+# @spec LLM-BIFROST-005
 @pytest.mark.asyncio
 async def test_complete_fails_closed_even_when_health_would_look_fine():
     """A mocked-healthy /health alone must not satisfy the budget check --
-    only _check_litellm_budget_available (which queries spend data, never
+    only _check_bifrost_budget_available (which queries quota data, never
     /health) gates the call. Simulating "health looks fine" here means:
     nothing about a healthy process is consulted at all on this path."""
     from modok.llm.gateway import complete
 
-    cfg = make_worker_backends_config([_litellm_backend()])
+    cfg = make_worker_backends_config([_bifrost_backend()])
     with patch("modok.llm.gateway._load_config", return_value=cfg):
         with patch(
-            "modok.llm.gateway._check_litellm_budget_available",
+            "modok.llm.gateway._check_bifrost_budget_available",
             new_callable=AsyncMock,
-            side_effect=LLMBudgetUnavailableError("spend data unconfirmed"),
+            side_effect=LLMBudgetUnavailableError("quota data unconfirmed"),
         ):
             with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
                 with pytest.raises(LLMBudgetUnavailableError):
-                    await complete([{"role": "user", "content": "hi"}], backend_name="litellm")
+                    await complete([{"role": "user", "content": "hi"}], backend_name="bifrost")
                 mock_call.assert_not_called()
 
 
-# @spec LLM-LITELLM-004, CTRL-PROP-018
+# @spec LLM-BIFROST-006, CTRL-PROP-018
 @pytest.mark.asyncio
-async def test_complete_raises_when_local_admission_ceiling_exhausted_even_if_litellm_budget_ok():
+async def test_complete_raises_when_local_admission_ceiling_exhausted_even_if_bifrost_budget_ok():
     from modok.llm.gateway import complete
     import modok.llm.gateway as gw
 
-    cloud_backend = {**_litellm_backend(), "cloud_capable": True}
+    cloud_backend = {**_bifrost_backend(), "cloud_capable": True}
     cfg = make_worker_backends_config([cloud_backend], cloud_admission_ceiling=0)
     gw._cloud_admission_calls_made = 0
     with patch("modok.llm.gateway._load_config", return_value=cfg):
-        with patch("modok.llm.gateway._check_litellm_budget_available", new_callable=AsyncMock):
+        with patch("modok.llm.gateway._check_bifrost_budget_available", new_callable=AsyncMock):
             with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
                 with pytest.raises(LLMBudgetUnavailableError):
-                    await complete([{"role": "user", "content": "hi"}], backend_name="litellm")
+                    await complete([{"role": "user", "content": "hi"}], backend_name="bifrost")
                 mock_call.assert_not_called()
 
 
-# @spec LLM-LITELLM-005
+# @spec LLM-BIFROST-007
 @pytest.mark.asyncio
-async def test_complete_forwards_correlation_as_metadata_for_litellm_backend():
+async def test_complete_forwards_correlation_as_headers_for_bifrost_backend():
     from modok.llm.gateway import complete
     from modok.llm.models import CorrelationIds
 
-    cfg = make_worker_backends_config([_litellm_backend()])
+    cfg = make_worker_backends_config([_bifrost_backend()])
     correlation = CorrelationIds(
         project_slug="stagehand", ticket_id="1001", run_id="run-1", retry_count=2, request_id="req-abc"
     )
     with patch("modok.llm.gateway._load_config", return_value=cfg):
-        with patch("modok.llm.gateway._check_litellm_budget_available", new_callable=AsyncMock):
+        with patch("modok.llm.gateway._check_bifrost_budget_available", new_callable=AsyncMock):
             with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
                 mock_call.return_value = ("ok", {}, "stop", None)
                 await complete(
-                    [{"role": "user", "content": "hi"}], backend_name="litellm", correlation=correlation
+                    [{"role": "user", "content": "hi"}], backend_name="bifrost", correlation=correlation
                 )
 
-    metadata = mock_call.call_args.kwargs["metadata"]
-    assert metadata == {
-        "project_slug": "stagehand",
-        "ticket_id": "1001",
-        "run_id": "run-1",
-        "retry_count": 2,
-        "request_id": "req-abc",
+    extra_headers = mock_call.call_args.kwargs["extra_headers"]
+    assert extra_headers == {
+        "x-request-id": "req-abc",
+        "x-bf-session-id": "run-1",
+        "x-bf-agent-correlation-id": "stagehand/1001/retry2",
     }
 
 
-# @spec LLM-LITELLM-006
+# @spec LLM-BIFROST-008
 @pytest.mark.asyncio
-async def test_complete_never_forwards_metadata_for_non_litellm_backend():
+async def test_complete_never_forwards_correlation_headers_for_non_bifrost_backend():
     from modok.llm.gateway import complete
     from modok.llm.models import CorrelationIds
 
@@ -2816,19 +2873,71 @@ async def test_complete_never_forwards_metadata_for_non_litellm_backend():
                 [{"role": "user", "content": "hi"}], backend_name="remote", correlation=correlation
             )
 
-    assert mock_call.call_args.kwargs["metadata"] is None
+    assert mock_call.call_args.kwargs["extra_headers"] is None
 
 
-# @spec LLM-LITELLM-007
+# @spec LLM-BIFROST-009
 @pytest.mark.asyncio
-async def test_complete_omits_metadata_when_correlation_is_none_even_for_litellm_backend():
+async def test_complete_omits_correlation_headers_when_correlation_is_none_even_for_bifrost_backend():
     from modok.llm.gateway import complete
 
-    cfg = make_worker_backends_config([_litellm_backend()])
+    cfg = make_worker_backends_config([_bifrost_backend()])
     with patch("modok.llm.gateway._load_config", return_value=cfg):
-        with patch("modok.llm.gateway._check_litellm_budget_available", new_callable=AsyncMock):
+        with patch("modok.llm.gateway._check_bifrost_budget_available", new_callable=AsyncMock):
             with patch("modok.llm.gateway._worker_call_with_retry", new_callable=AsyncMock) as mock_call:
                 mock_call.return_value = ("ok", {}, "stop", None)
-                await complete([{"role": "user", "content": "hi"}], backend_name="litellm")
+                await complete([{"role": "user", "content": "hi"}], backend_name="bifrost")
 
-    assert mock_call.call_args.kwargs["metadata"] is None
+    assert mock_call.call_args.kwargs["extra_headers"] is None
+
+
+# @spec LLM-BIFROST-010
+@pytest.mark.asyncio
+async def test_worker_chat_completion_never_sends_fallbacks_body_field():
+    """Bifrost's own fallback/substitution is opt-in via a `fallbacks`
+    request-body field (docs.getbifrost.ai/features/fallbacks) -- complete()
+    must never send it, for any backend, so no substitution can occur by
+    construction rather than by a config guard."""
+    import json as _json
+
+    from modok.llm.gateway import _worker_chat_completion
+
+    captured_body = {}
+
+    class _FakeStreamCtx:
+        async def __aenter__(self):
+            resp = MagicMock()
+            resp.status_code = 200
+
+            async def aiter_bytes():
+                yield _json.dumps(
+                    {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {}}
+                ).encode()
+
+            resp.aiter_bytes = aiter_bytes
+            return resp
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None, json=None):
+            captured_body.update(json or {})
+            return _FakeStreamCtx()
+
+    with patch("modok.llm.gateway.httpx.AsyncClient", return_value=_FakeClient()):
+        await _worker_chat_completion(
+            messages=[{"role": "user", "content": "hi"}],
+            endpoint="http://127.0.0.1:8080",
+            model="omlx/mock-model",
+            timeout=5.0,
+            extra_headers={"x-bf-session-id": "run-1"},
+        )
+
+    assert "fallbacks" not in captured_body

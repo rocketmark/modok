@@ -39,6 +39,6 @@ jobs:
           # -x: follow `source` paths that are dynamic ($SCRIPT_DIR/...) so
           # shellcheck can resolve them against the lib/*.sh files also
           # passed below, instead of just reporting SC1091 and stopping.
-          shellcheck -x ops/modok-platform/modok-platform ops/modok-platform/lib/*.sh ops/modok-platform/verify_no_message_logging.sh
+          shellcheck -x ops/modok-platform/modok-platform ops/modok-platform/lib/*.sh ops/modok-platform/verify_no_content_logging.sh
       - name: pytest (fake external tools, no real services required)
         run: python -m pytest tests/test_modok_platform_deployment.py -q

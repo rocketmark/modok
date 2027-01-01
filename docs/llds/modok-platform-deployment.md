@@ -1,18 +1,18 @@
-# MODOK Platform Deployment (M4D)
+# MODOK Platform Deployment (M4D; reworked for Bifrost in M4D-R)
 
 ## Context and Design Philosophy
 
-Before M4D, "getting MODOK running on a machine" meant following `docs/setup.md`'s manual bash steps for Quine and a local LLM backend, by hand, once per machine. M4D adds two more native services (PostgreSQL, LiteLLM) and needs this to be **repeatable and idempotent** — install/upgrade/rollback on a machine (the Mac mini) that may be in any state: nothing installed, everything installed and healthy, or some partial/broken state from a previous attempt. One unified installer covers all six components MODOK actually depends on to run end to end: MODOK's own Python environment, the controller's, Quine, oMLX, PostgreSQL, and LiteLLM.
+Before M4D, "getting MODOK running on a machine" meant following `docs/setup.md`'s manual bash steps for Quine and a local LLM backend, by hand, once per machine. M4D added a unified gateway (LiteLLM) with PostgreSQL-backed accounting, each discovered/installed/started idempotently alongside MODOK's own Python environment, the controller's, Quine, and oMLX — six components. M4D-R replaces LiteLLM+PostgreSQL+Docker (ADR-0013's container workaround for a real LiteLLM/Prisma packaging defect) with [Bifrost](https://github.com/maximhq/bifrost) — a genuinely native Go binary with its own embedded SQLite persistence — per ADR-0014. **The platform now has five components, not six**, and no container runtime dependency at all.
 
-**The one rule that governs every verb:** discover the real state of each component before acting on it. Never install something present, never restart something already healthy, never touch a component this installer didn't create.
+**The one rule that governs every verb, unchanged from M4D:** discover the real state of each component before acting on it. Never install something present, never restart something already healthy, never touch a component this installer didn't create.
 
 ## Component Discovery Matrix
 
-For each of the six components, `modok-platform` determines exactly one of three states before any verb (other than `health`/`--plan`) takes any action:
+For each of the five components, `modok-platform` determines exactly one of three states before any verb (other than `health`/`--plan`) takes any action:
 
 | State | Meaning | `install` action | `start` action | `stop`/`upgrade` action |
 |---|---|---|---|---|
-| **absent** | Not installed at all (binary/package/venv missing) | Install it | N/A (install implies start where applicable) | N/A |
+| **absent** | Not installed at all (binary/venv missing) | Install it | N/A (install implies start where applicable) | N/A |
 | **present + stopped** | Installed, not currently running | Leave installed, don't reinstall | Start it | N/A (nothing to stop) |
 | **present + healthy** | Installed and running/importable | Leave entirely alone, report it | Leave alone, report it | Act only if MODOK-managed (see below) |
 
@@ -22,19 +22,13 @@ Detection per component (all read-only, no side effects):
 - **Controller** (`controller/`): same pattern against `modok_controller`.
 - **Quine**: `~/.modok/quine.jar` present + `~/.modok/quine.pid` holds a live PID that answers `http://127.0.0.1:8080` → healthy; jar present, nothing listening → stopped; jar absent → absent. (Reuses the files `docs/setup.md` already establishes — this installer never re-downloads a present jar.)
 - **oMLX**: `omlx` binary on `PATH` + a process matching `omlx-server` found via `ps` → healthy; binary present, no process → stopped; binary absent → absent.
-- **PostgreSQL**: `brew list --versions postgresql@17` resolves + `pg_isready` succeeds against the local socket → healthy; formula present, `pg_isready` fails → stopped; formula absent → absent. **Never assumed present** — the Mac mini may have none of this.
-- **LiteLLM**: `pipx list` shows `litellm==1.112.9` (exact pin, not "any litellm") + a process matching `litellm` answering its configured port's `/health` → healthy; installed, nothing listening → stopped; not installed, or installed at the wrong pinned version → absent (a version mismatch is treated as absent, triggering a controlled reinstall at the pinned version, never a silent run against the wrong one).
+- **Bifrost** (M4D-R): `~/.modok/bifrost/bifrost-http` present, executable, **and its SHA-256 matches the pinned version's published checksum** + a process matching `bifrost-http` found via `pgrep` + something answers `http://127.0.0.1:$MODOK_BIFROST_PORT/` → healthy; binary present with the right checksum, nothing answering → stopped; binary absent, **or present with the wrong checksum** → absent (a checksum mismatch is treated exactly like M4D's LiteLLM image-tag mismatch — a controlled re-download at the pin, never a silent run against the wrong binary).
+
+PostgreSQL and Docker discovery are removed entirely — neither is a dependency of this platform any more.
 
 ## Ownership Classification
 
-Independent of present/absent, every component is tagged at detection time:
-
-- **MODOK-managed**: this installer (or `docs/setup.md`'s documented MODOK-specific steps) created it — Quine's `~/.modok/quine.jar` + launchd plist, oMLX if installed via this installer, LiteLLM always (it has no other reason to exist on this machine), and a PostgreSQL *role/database* created by this installer even when the PostgreSQL *server* itself is externally-managed.
-- **Externally-managed**: a PostgreSQL server that predates MODOK and serves other databases too (common on a shared Mac mini), or any component manually installed/started outside this tooling.
-
-`stop` and `upgrade` act **only** on MODOK-managed components. An externally-managed PostgreSQL server is never stopped or upgraded by `modok-platform` — only the MODOK-owned role/database/credentials inside it are. This is reported explicitly in `health` and `--plan` output so an operator always knows which of the six rows is "ours" vs "theirs."
-
-**`start` is the one asymmetric exception**: starting an already-installed, currently-stopped externally-managed PostgreSQL server is permitted — MODOK can't reach its own database inside it otherwise, and bringing an existing service back up is far less consequential than stopping or upgrading it. The restriction is specifically on `stop`/`upgrade`, not on `start`.
+Every component installed by this platform is **MODOK-managed** — there is no longer an externally-managed component possible by construction (PostgreSQL was the one component under M4D that could be externally-managed; it's gone). The ownership-classification mechanism itself (the second column `health`/`--plan` print) is retained unchanged in the code, since a future component could reintroduce the externally-managed case, but nothing currently exercises that branch.
 
 ## Commands
 
@@ -49,60 +43,55 @@ modok-platform restore --from <backup-id>
 modok-platform rollback
 ```
 
-`--plan` is a dry run: runs the full discovery matrix and prints, per component, the state found and the exact action that would be taken — installs nothing, starts nothing, writes nothing. This is the mode used for the laptop pre-approval report (discovery + intended actions, no side effects) and the first command run against the Mac mini before any real action there.
+Unchanged from M4D in shape and intent; see `docs/modok-platform-runbook.md` for the step-by-step procedure.
 
-Each verb other than `health`/`--plan` is itself idempotent at the per-component level: running `install` twice in a row produces identical discovery results the second time (everything now present+healthy) and takes zero actions beyond re-confirming that.
+## Binary Download and Verification (supersedes M4D's Credential/Config rendering for LiteLLM)
 
-## Credential Provisioning
+Bifrost ships no package manager artifact this installer trusts unverified — the native binary is downloaded directly from the vendor's own CDN (`https://downloads.getmaxim.ai/bifrost/<version>/darwin/arm64/bifrost-http`) and its SHA-256 is checked against the vendor-published `.sha256` sidecar **before** the binary is ever marked executable or run. This is a deliberate strengthening over the convenience `npx -y @maximhq/bifrost` wrapper, which performs no such check (confirmed by reading its `bin.js` during M4D-R dependency preflight, issue #54) — the installer does the verification that wrapper skips, rather than delegating trust to it.
 
-On first `install` where LiteLLM is absent:
+Both Mac minis and this dev laptop are Apple Silicon; **darwin/arm64 is the only platform this installer supports.** A different platform/arch is a deliberate, explicit unsupported-platform error (`ensure_bifrost_binary` refuses and explains why), never a silent wrong-binary download.
 
-1. Generate a master key (`openssl rand -hex 32`), write to `~/.modok/litellm/master.key`, `chmod 600`. Never regenerated if the file already exists — a second `install` run reuses it.
-2. Start LiteLLM with that master key configured as its own admin credential.
-3. Use the master key, once, to call LiteLLM's own key-management API and create: a team with a budget, and a **scoped virtual key** restricted to that team and to the single configured oMLX model route. Write the virtual key to `~/.modok/litellm/modok.key`, `chmod 600`.
-4. MODOK's own gateway config (`~/.modok/config.toml`) references `~/.modok/litellm/modok.key` as the backend entry's `api_key` — **never** the master key. The gateway code has no code path that ever reads `master.key`.
+## Credential Provisioning (supersedes M4D's LiteLLM master-key/scoped-key design)
 
-A PostgreSQL password, if PostgreSQL itself is freshly installed by this tooling, is likewise generated once and stored at `~/.modok/postgres/litellm_db.pass`, `chmod 600`; if PostgreSQL is externally-managed, this installer only creates its own role/database inside it using a generated password with the same storage convention.
+On first `install`/`start` where Bifrost is absent or not yet provisioned:
 
-## Config Templates
+1. Generate a setup token (`openssl rand -hex 32`), write to `~/.modok/bifrost/setup.token`, `chmod 600`. Never regenerated if the file already exists — a second `install`/`start` run reuses it. This is the direct analog of M4D's LiteLLM master key: used only to bootstrap Bifrost's own governance objects, never placed in MODOK's own gateway config, never read by `src/modok/llm/gateway.py`.
+2. Start Bifrost with that token set via the `BIFROST_SETUP_TOKEN` environment variable (the launchd plist's `EnvironmentVariables` dict, not a command-line flag — live-confirmed this is the mechanism Bifrost's own `-help` output and its admin-API 403 error message both point to).
+3. Register one custom OpenAI-compatible provider per configured `[[llm.backends]]` entry in `~/.modok/config.toml` (`protocol="openai"`, `accounting` not `"litellm"`) — **never a hardcoded hostname/IP in this installer's own code**; both Mac minis' oMLX endpoints register the same way, from the same code, driven entirely by what the operator has configured on that machine. Each provider's `network_config.base_url` is the configured endpoint with any trailing `/v1` stripped (live-verified: Bifrost's OpenAI-compatible client appends the version path itself; a `/v1`-suffixed `base_url` produces a broken double `/v1/v1/...` upstream request).
+4. Mint (once) a **scoped virtual key** via Bifrost's own governance API (`POST /api/governance/virtual-keys`), restricted to the registered provider(s)/model(s) via `provider_configs`, carrying `disable_content_logging: true`, and carrying a real budget in the same call's top-level `budgets` array (`max_limit`/`reset_duration` — Bifrost's docs explicitly name the singular `budget`/`budget_id` fields as removed; this was a real gap found and closed during M4D-R implementation, not assumed from a first guess). Write the key to `~/.modok/bifrost/modok.key`, `chmod 600`.
+5. MODOK's own gateway config (`~/.modok/config.toml`) references `~/.modok/bifrost/modok.key` as the accounted backend entry's `api_key` — **never** the setup token. The gateway code has no code path that ever reads `setup.token`.
 
-- `litellm.config.yaml.template`: one `model_list` entry pointing at the existing oMLX endpoint, `general_settings.turn_off_message_logging: true`, no `router_settings.fallbacks`, no duplicated `model_name` across entries. `install.sh`/`health.sh` lint the *rendered* config (not just the template) for both conditions before starting LiteLLM — a template can't drift, but a hand-edited rendered file could, so the lint runs every time, not only at template-render time.
-- `io.modok.litellm.plist.template`: launchd agent, parallel to `docs/setup.md`'s existing `io.modok.quine.plist` (same `KeepAlive`/log-redirection pattern).
+## Native Service, launchd-Managed (supersedes M4D's Docker container lifecycle)
 
-## Pinned Versions and Their Validation
+Bifrost runs as a native launchd agent, `io.modok.bifrost.plist`, parallel to Quine's existing `io.modok.quine.plist` pattern (`docs/setup.md`) — `RunAtLoad`/`KeepAlive`/log-redirection, the same shape. There is no container to pull, start, or stop; `cmd_start`/`cmd_stop` call `launchctl load`/`unload` against the rendered plist. The plist's path is overridable via `MODOK_BIFROST_PLIST_PATH` (default: the real per-user `~/Library/LaunchAgents/io.modok.bifrost.plist`) — a real finding from manual verification: an un-overridden path would have every test run write into this developer's actual `LaunchAgents` directory, exactly the kind of real-machine side effect this platform's own discovery-before-action discipline exists to prevent outside of an explicit, approved install.
 
-- `litellm==1.112.9` — the originally-considered `1.112.7` was found, before being committed to, inside the affected range of a December 2026 critical (CVSS 9.9) virtual-key-to-admin-takeover advisory; `1.112.9` is the fixed release on the same minor line (predates `1.114.0`'s breaking config changes). See `docs/adr/0012-litellm-optional-gateway-and-postgres-accounting.md`.
-- `postgresql@17` (>=17.12) — 17.12 is itself the fixed release for the relevant December 2026 PostgreSQL CVEs (composite-value type confusion, PL/Tcl and portal-setup use-after-free) and is what's available via Homebrew at review time.
-- **This is not a one-time check.** `upgrade.sh` re-runs a pinned-version advisory check (`pip-audit` against the installed LiteLLM version; the equivalent Homebrew/CVE check for PostgreSQL) every time it runs, and records the outcome and date in this file's own changelog section (below) — an upgrade that finds a newer security-fixed release available reports it; it does not silently auto-upgrade past the pin without being asked.
-
-### Validation log
-
-| Date | Component | Result |
-|---|---|---|
-| 2026-12-31 | litellm | `1.112.7` found vulnerable (GHSA, CVSS 9.9, virtual-key→admin); re-pinned to `1.112.9` before any install occurred. |
-| 2026-12-31 | postgresql@17 | `17.12` (installed) already current for known December 2026 advisories; no action needed. |
+**Default port:** `8090` (`MODOK_BIFROST_PORT` overridable). Bifrost's own documented default, `8080`, is the same port Quine already uses on this platform — defaulting there too would be a real, silent collision on every machine running both, found by inspection before this installer was ever run against a real Quine instance, not after a real clash.
 
 ## Resource Monitoring
 
-Reuses `controller/src/modok_controller/memory_monitor.py`'s existing `VMStatSnapshot` (system-wide `vm_stat`, the only signal M4.6 found reliable for oMLX's Metal-resident memory) and `ProcessMemory` (`ps -o rss`, reliable for non-GPU-resident processes). PostgreSQL and LiteLLM are **not** GPU-resident, so `ps -o rss` is trustworthy for them — unlike oMLX. A new `modok-controller resource-report` command extends the existing benchmark report to also look up and report the PostgreSQL and LiteLLM process RSS by name, alongside the existing system-wide `vm_stat` totals and oMLX/Quine figures; `ops/modok-platform/health.sh` calls this command as part of its six-component report rather than re-implementing memory parsing in bash.
+Unchanged from M4D in spirit — `ps -o rss` is trustworthy for Bifrost (not GPU-resident, unlike oMLX). `modok-controller resource-report`'s extension to look up Bifrost's own process RSS by name, alongside oMLX/Quine, is carried forward as a follow-up to this LLD, not yet re-pointed from `litellm`/`postgres` process names to `bifrost-http`.
 
 ## Backup, Restore, Rollback
 
-- `backup`: `pg_dump` of LiteLLM's database to `~/.modok/backups/litellm-<timestamp>.sql`, plus a copy of `~/.modok/litellm/*.key` (credentials) and the rendered config — everything needed to restore without re-provisioning.
-- `restore --from <id>`: stops LiteLLM (if MODOK-managed), restores the dump via `psql`, restores the credential/config files, restarts.
-- `rollback`: invoked automatically by `install`/`upgrade` on a failed step partway through — undoes only the steps that succeeded in the failed run (tracked via a step-log written before each action), never a blind restore-to-backup unless the operator explicitly asks for one. Existing Quine/oMLX state is never part of any MODOK-platform backup/restore/rollback operation — they are out of scope entirely, by the ownership rule above.
+- `backup`: copies Bifrost's SQLite databases (`config.db`, `logs.db`, and their `-wal`/`-shm` siblings if present) plus `~/.modok/bifrost/*.token` and `*.key` (credentials) to `~/.modok/backups/bifrost-<timestamp>/` — everything needed to restore without re-provisioning. Simpler than M4D's `pg_dump`-based backup: a file copy is sufficient for SQLite, no database-server-specific dump/restore tooling required.
+- `restore --from <id>`: unloads the launchd agent (if MODOK-managed), restores the database/credential files via copy, reloads.
+- `rollback`: invoked automatically by `install`/`upgrade` on a failed step partway through — undoes only the steps that succeeded in the failed run (tracked via a step-log written before each action: `bifrost-binary`, `bifrost-setup-token`, `bifrost-plist`), never a blind restore-to-backup unless the operator explicitly asks for one. Existing Quine/oMLX state is never part of any MODOK-platform backup/restore/rollback operation — they are out of scope entirely, unchanged from M4D.
 
 ## Non-Destructive Handling of Pre-Existing Quine/oMLX State
 
-`install`/`start`/`stop`/`upgrade` never write to `~/.modok/quine.*` or send any signal to an `omlx-server` process. Verified by test (`tests/test_modok_platform_deployment.py`): a fake pre-existing Quine jar/config and a fake `omlx-server` process footprint are hashed/PID-recorded before a full `install` run and compared byte-for-byte/PID-for-PID after.
+Unchanged from M4D: `install`/`start`/`stop`/`upgrade` never write to `~/.modok/quine.*` or send any signal to an `omlx-server` process. Verified by test (`tests/test_modok_platform_deployment.py`).
 
 ## Local-Only Network Defaults
 
-LiteLLM and PostgreSQL both bind `127.0.0.1` only in the rendered templates; no step in this installer opens a non-loopback listener. Exposing either beyond localhost is an explicit, separate, out-of-scope operator decision this milestone does not make for them.
+Bifrost binds `127.0.0.1` only by default (`-host localhost`, Bifrost's own documented flag default, confirmed during preflight); no step in this installer opens a non-loopback listener. PostgreSQL's equivalent requirement from M4D is moot — there is no PostgreSQL dependency left to configure.
+
+## Multi-Host Inference (new in M4D-R)
+
+The primary Mac mini (M4 Pro, 24 GB) and the secondary inference machine (48 GB) are both configured as Bifrost providers from the same `ensure_providers` code path, driven by however many `[[llm.backends]]` entries the operator has configured in `~/.modok/config.toml` on that machine — one provider per entry, named `omlx-<backend-name>`. Nothing in this installer's own source contains either machine's hostname or IP address. This is new capability relative to M4D (which only ever addressed the one, single-machine oMLX instance LiteLLM was configured against); it does not introduce distributed inference, model sharding, or scheduling logic — each provider is still a single, independently-addressed endpoint, and MODOK's own gateway (`src/modok/llm/gateway.py`) still selects a specific backend by name deterministically (ADR-0011), never across machines automatically.
 
 ## References
 
-- `docs/adr/0012-litellm-optional-gateway-and-postgres-accounting.md` — the architecture decisions this installer implements.
-- `docs/llds/llm-gateway.md` §"LiteLLM Backend & Accounting Correlation (M4D)" — the gateway side this installer's LiteLLM instance serves.
+- `docs/adr/0014-bifrost-native-gateway-supersedes-litellm.md` — the architecture decisions this installer implements (supersedes `docs/adr/0012`/`0013`).
+- `docs/llds/llm-gateway.md` §"Bifrost Backend & Accounting Correlation (M4D-R)" — the gateway side this installer's Bifrost instance serves.
 - `docs/setup.md` — existing Quine/oMLX manual steps, reused (not duplicated) by this installer's detection logic.
 - `docs/modok-platform-runbook.md` — the Mac-mini-specific step-by-step procedure built on these commands.

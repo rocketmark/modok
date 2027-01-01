@@ -1,6 +1,6 @@
 # ADR-0012: LiteLLM as an optional gateway backend; PostgreSQL accounting; native platform installer (amends ADR-0002, ADR-0006, ADR-0011)
 
-Status: Accepted
+Status: Superseded by [0014](0014-bifrost-native-gateway-supersedes-litellm.md) (2027-01-01) — LiteLLM/Postgres/Docker replaced by Bifrost's native binary + embedded SQLite. Kept in full below, unedited, as the historical record this project's ADR convention requires.
 Date: 2026-12-31
 
 ## Context

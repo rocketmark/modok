@@ -263,7 +263,7 @@ The LLM interface is an abstract boundary with local-first defaults. A local mod
 
 No LLM SDK is a hard dependency. For local calls, the gateway uses Ollama's native `/api/chat` endpoint directly (which supports `think: false` and `format: json` natively). For remote calls, the OpenAI-compatible `/v1/chat/completions` endpoint is used.
 
-**M4D**: LiteLLM (free, self-hosted) is an optional backend behind this same abstraction — just another `protocol="openai"` entry pointed at LiteLLM's own OpenAI-compatible endpoint, used when unified accounting across backends is wanted. Direct oMLX operation remains available as a separate, explicitly configured standalone backend; nothing switches between the two automatically. See `docs/adr/0012-litellm-optional-gateway-and-postgres-accounting.md`.
+**M4D-R**: [Bifrost](https://github.com/maximhq/bifrost) (free, self-hosted, native binary) is an optional backend behind this same abstraction — just another `protocol="openai"` entry pointed at Bifrost's own OpenAI-compatible endpoint, used when unified accounting across backends is wanted. Direct oMLX operation remains available as a separate, explicitly configured standalone backend; nothing switches between the two automatically. Bifrost supersedes M4D's LiteLLM backend (native binary with embedded SQLite, replacing a Docker-containerized proxy with Postgres accounting — see `docs/adr/0014-bifrost-native-gateway-supersedes-litellm.md`).
 
 ### 3. Explicit metadata is truth; LLM output is a proposal, validated before it's trusted
 

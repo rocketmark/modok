@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.modok.bifrost</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BIFROST_BINARY__</string>
+    <string>-app-dir</string>
+    <string>__BIFROST_DIR__</string>
+    <string>-port</string>
+    <string>__BIFROST_PORT__</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BIFROST_SETUP_TOKEN</key>
+    <string>__SETUP_TOKEN__</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__BIFROST_DIR__/bifrost.log</string>
+  <key>StandardErrorPath</key>
+  <string>__BIFROST_DIR__/bifrost.log</string>
+</dict>
+</plist>

@@ -65,11 +65,16 @@ def _resolve_backends(cfg: dict) -> list[dict]:
 
     Supports both new-style [[llm.backends]] list and legacy flat local_*/remote_* keys.
 
-    M4D (LLM-LITELLM-001): raises LLMConfigError, at load time, when `mode="auto"` (the
+    M4D-R (LLM-BIFROST-001): raises LLMConfigError, at load time, when `mode="auto"` (the
     default) is combined with more than one backend where at least one carries
-    `accounting="litellm"` -- an auto-escalating list must never be able to include a
-    LiteLLM-accounted route next to anything else. A single-entry list is never
+    `accounting="bifrost"` -- an auto-escalating list must never be able to include a
+    Bifrost-accounted route next to anything else. A single-entry list is never
     ambiguous (nothing to escalate to), matching LLM-BACK-005's existing precedent.
+
+    M4D-R (LLM-BIFROST-002): raises LLMConfigError, at load time and regardless of
+    `mode`, when any backend carries the superseded M4D value `accounting="litellm"` --
+    M4D-R does not support both gateway backends simultaneously; this is a migration
+    error, not a silent fallback.
     """
     backends_raw: list[dict] = cfg.get("backends", [])
     if backends_raw:
@@ -88,15 +93,23 @@ def _resolve_backends(cfg: dict) -> list[dict]:
                 "cloud_capable": bool(b.get("cloud_capable", False)),
             })
 
+        if any(b["accounting"] == "litellm" for b in result):
+            raise LLMConfigError(
+                "accounting=\"litellm\" is no longer supported -- M4D-R replaced the "
+                "LiteLLM/Postgres/Docker gateway with Bifrost. Migrate the backend "
+                "entry to accounting=\"bifrost\" and point it at a running Bifrost "
+                "instance. See docs/adr/0014-bifrost-native-gateway-supersedes-litellm.md."
+            )
+
         mode = cfg.get("mode", "auto")
         if mode == "auto" and len(result) > 1 and any(
-            b["accounting"] == "litellm" for b in result
+            b["accounting"] == "bifrost" for b in result
         ):
             raise LLMConfigError(
                 "mode=\"auto\" may not be combined with more than one backend when any "
-                "backend has accounting=\"litellm\" -- a LiteLLM-accounted route must be "
+                "backend has accounting=\"bifrost\" -- a Bifrost-accounted route must be "
                 "the sole entry in its list (mode=\"first\"), never part of an "
-                "auto-escalating list. See docs/adr/0012."
+                "auto-escalating list. See docs/adr/0014."
             )
         return result
 
@@ -452,14 +465,15 @@ async def _dispatch_async(
 
 
 # ---------------------------------------------------------------------------
-# M4D: LiteLLM accounting -- fail-closed budget check and local admission
+# M4D-R: Bifrost accounting -- fail-closed budget check and local admission
 # ceiling. A passing /health response is deliberately NOT accepted as proof
-# budget enforcement works (docs/adr/0012); this queries LiteLLM's own
-# key-level spend-check endpoint for real accounting data instead.
+# budget enforcement works (docs/adr/0014, same rationale M4D established
+# for LiteLLM in docs/adr/0012); this queries Bifrost's own virtual-key
+# quota endpoint for real accounting data instead.
 # ---------------------------------------------------------------------------
 
 # A small, local, MODOK-owned ceiling on cloud-capable calls -- corroborating
-# evidence alongside LiteLLM's own accounting, never delegated to it. Reset
+# evidence alongside Bifrost's own accounting, never delegated to it. Reset
 # is a process-lifetime concern the controller owns; this module just
 # enforces whatever count it's been told about.
 _cloud_admission_calls_made = 0
@@ -468,7 +482,7 @@ _cloud_admission_calls_made = 0
 def _check_local_admission_ceiling(cfg: dict) -> None:
     """Raises LLMBudgetUnavailableError when MODOK's own conservative
     admission ceiling for cloud-capable calls is exhausted, independent of
-    whatever LiteLLM itself reports. `cloud_admission_ceiling` is unset
+    whatever Bifrost itself reports. `cloud_admission_ceiling` is unset
     (None) by default, meaning "no cloud-capable backend is configured to
     need this check" -- callers only reach here for cloud_capable=True
     backends, and a missing ceiling for one of those is itself fail-closed
@@ -487,46 +501,60 @@ def _check_local_admission_ceiling(cfg: dict) -> None:
     _cloud_admission_calls_made += 1
 
 
-def _litellm_admin_base(endpoint: str) -> str:
-    """LiteLLM's admin/management API (/key/info, /team/new, ...) lives at
-    the server root, not under the OpenAI-compatible /v1 completions path
-    backend entries configure as `endpoint` -- confirmed by a real 404
-    during M4D laptop verification (the budget check was silently hitting
-    `.../v1/key/info`, which doesn't exist, instead of `.../key/info`)."""
+def _bifrost_admin_base(endpoint: str) -> str:
+    """Bifrost's governance API (/api/governance/...) lives at the server
+    root, not under the OpenAI-compatible /v1 completions path backend
+    entries configure as `endpoint` -- same host-vs-path-prefix pattern
+    M4D found for LiteLLM's own admin API."""
     base = endpoint.rstrip("/")
     if base.endswith("/v1"):
         base = base[: -len("/v1")]
     return base
 
 
-async def _check_litellm_budget_available(endpoint: str, api_key: str, timeout: float) -> None:
-    """Queries LiteLLM's own key-level spend-check endpoint for real
-    accounting data. A /health response alone is explicitly not accepted
-    here -- it proves only that the proxy process answers HTTP, not that
-    its Postgres-backed spend tracking is live (docs/adr/0012)."""
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+async def _check_bifrost_budget_available(endpoint: str, api_key: str, timeout: float) -> None:
+    """Queries Bifrost's own virtual-key quota endpoint
+    (GET /api/governance/virtual-keys/quota, authenticated with the
+    backend's own virtual key via the x-bf-vk header) for real accounting
+    data. A /health response alone is explicitly not accepted here -- it
+    proves only that the gateway process answers HTTP, not that its
+    SQLite-backed spend tracking is live (docs/adr/0014).
+
+    An empty `budgets` array is treated identically to an unreachable or
+    erroring endpoint (LLM-BIFROST-004): live preflight testing found that
+    a virtual key with no budget attached returns the same empty array a
+    broken check would, so "budget state could not be positively
+    confirmed" is the only safe reading of an empty array -- never
+    "unlimited, proceed"."""
+    headers = {"x-bf-vk": api_key}
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(f"{_litellm_admin_base(endpoint)}/key/info", headers=headers)
+            resp = await client.get(
+                f"{_bifrost_admin_base(endpoint)}/api/governance/virtual-keys/quota",
+                headers=headers,
+            )
     except (httpx.TimeoutException, httpx.RequestError) as exc:
         raise LLMBudgetUnavailableError(
-            f"LiteLLM budget/accounting check unreachable: {exc}"
+            f"Bifrost budget/accounting check unreachable: {exc}"
         ) from exc
 
     if resp.status_code != 200:
         raise LLMBudgetUnavailableError(
-            f"LiteLLM budget/accounting check returned {resp.status_code}"
+            f"Bifrost budget/accounting check returned {resp.status_code}"
         )
     try:
         data = resp.json()
-        info = data.get("info", data)
-        if "spend" not in info:
-            raise KeyError("spend")
-    except (json.JSONDecodeError, KeyError, AttributeError) as exc:
+        budgets = data["budgets"]
+        if not budgets:
+            raise KeyError("budgets is empty")
+        if not any(
+            float(b.get("current_usage", 0)) < float(b.get("max_limit", 0))
+            for b in budgets
+        ):
+            raise ValueError("every configured budget is exhausted")
+    except (json.JSONDecodeError, KeyError, AttributeError, ValueError, TypeError) as exc:
         raise LLMBudgetUnavailableError(
-            "LiteLLM budget/accounting check returned no confirmable spend data"
+            "Bifrost budget/accounting check returned no confirmable, available budget"
         ) from exc
 
 
@@ -539,17 +567,26 @@ async def _worker_chat_completion(
     max_tokens: int | None = None,
     enable_thinking: bool | None = None,
     temperature: float | None = None,
-    metadata: dict | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[str, dict, str | None, str | None]:
     """Returns (content, usage_dict, finish_reason, reasoning_content).
 
     Unlike _chat_completion, always requests response_format={"type":
     "json_object"} is NOT assumed here -- the worker-adapter caller decides
     per CTRL-WORKER-* whether structured JSON is required; this function
-    just passes through whatever response_format it's given (or none)."""
+    just passes through whatever response_format it's given (or none).
+
+    `extra_headers` (M4D-R, LLM-BIFROST-007): correlation identifiers for
+    accounting="bifrost" backends are forwarded as request headers, not a
+    request-body field -- unlike M4D's LiteLLM backend, which used a
+    `metadata` body field. `complete()` never sends a `fallbacks` body
+    field either (LLM-BIFROST-010), so Bifrost's own opt-in substitution
+    never triggers."""
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    if extra_headers:
+        headers.update(extra_headers)
 
     body: dict = {"model": model, "messages": messages, "stream": False}
     if max_tokens is not None:
@@ -558,8 +595,6 @@ async def _worker_chat_completion(
         body["enable_thinking"] = enable_thinking
     if temperature is not None:
         body["temperature"] = temperature
-    if metadata is not None:
-        body["metadata"] = metadata
 
     async with httpx.AsyncClient(timeout=timeout) as client:
         try:
@@ -608,7 +643,7 @@ async def _worker_call_with_retry(
     max_tokens: int | None = None,
     enable_thinking: bool | None = None,
     temperature: float | None = None,
-    metadata: dict | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[str, dict, str | None, str | None]:
     """Same retry shape as _call_with_retry: retry network/5xx failures up
     to max_retries with a flat 1s delay; never retry a 4xx."""
@@ -624,7 +659,7 @@ async def _worker_call_with_retry(
                 max_tokens=max_tokens,
                 enable_thinking=enable_thinking,
                 temperature=temperature,
-                metadata=metadata,
+                extra_headers=extra_headers,
             )
         except (asyncio.TimeoutError, LLMUnavailableError) as exc:
             last_exc = exc
@@ -646,11 +681,12 @@ async def complete(
     timeout: float | None = None,
     max_retries: int | None = None,
 ) -> WorkerCompletionResult:
-    """Worker-adapter completion (M4.1; M4D adds `correlation` + fail-closed
-    accounting). `backend_name` must match a configured [[llm.backends]]
-    entry's `name` field exactly (deterministic routing, M4.2 -- never
-    "local"/"remote"/"auto", which select by list position for the
-    diagnostic-plane call path above, not by name).
+    """Worker-adapter completion (M4.1; M4D added `correlation` + fail-closed
+    accounting via LiteLLM; M4D-R re-points both at Bifrost). `backend_name`
+    must match a configured [[llm.backends]] entry's `name` field exactly
+    (deterministic routing, M4.2 -- never "local"/"remote"/"auto", which
+    select by list position for the diagnostic-plane call path above, not
+    by name).
 
     Does no schema validation and no JSON parsing of the response content
     -- returns it verbatim in WorkerCompletionResult.content. The caller
@@ -663,23 +699,27 @@ async def complete(
     resolved_timeout = timeout if timeout is not None else _get_timeout(cfg, "timeout_complete")
     resolved_retries = max_retries if max_retries is not None else int(cfg.get("max_retries", 2))
 
-    # M4D (LLM-LITELLM-002/003/004, CTRL-PROP-018): fail closed before ever
-    # making the call, not after. A LiteLLM-accounted backend's budget must
-    # be positively confirmed (never inferred from a healthy /health
-    # response); a cloud-capable backend additionally requires MODOK's own
-    # local admission ceiling to permit it, independent of LiteLLM's state.
-    metadata: dict | None = None
-    if backend["accounting"] == "litellm":
-        await _check_litellm_budget_available(
+    # M4D-R (LLM-BIFROST-003/004/005/006, CTRL-PROP-018): fail closed before
+    # ever making the call, not after. A Bifrost-accounted backend's budget
+    # must be positively confirmed (never inferred from a healthy /health
+    # response, and never inferred from an empty-but-unconfirmed budgets
+    # array); a cloud-capable backend additionally requires MODOK's own
+    # local admission ceiling to permit it, independent of Bifrost's state.
+    extra_headers: dict[str, str] | None = None
+    if backend["accounting"] == "bifrost":
+        await _check_bifrost_budget_available(
             endpoint=backend["endpoint"], api_key=backend["api_key"], timeout=resolved_timeout
         )
         if correlation is not None:
-            metadata = {
-                "project_slug": correlation.project_slug,
-                "ticket_id": correlation.ticket_id,
-                "run_id": correlation.run_id,
-                "retry_count": correlation.retry_count,
-                "request_id": correlation.request_id,
+            # LLM-BIFROST-007: three live-verified Bifrost headers, each
+            # landing in its own indexed logs.db column -- see
+            # docs/llds/llm-gateway.md for the full mapping table.
+            extra_headers = {
+                "x-request-id": correlation.request_id,
+                "x-bf-session-id": correlation.run_id,
+                "x-bf-agent-correlation-id": (
+                    f"{correlation.project_slug}/{correlation.ticket_id}/retry{correlation.retry_count}"
+                ),
             }
     if backend["cloud_capable"]:
         _check_local_admission_ceiling(cfg)
@@ -694,7 +734,7 @@ async def complete(
         max_tokens=max_tokens,
         enable_thinking=enable_thinking,
         temperature=temperature,
-        metadata=metadata,
+        extra_headers=extra_headers,
     )
 
     usage = CompletionUsage(
