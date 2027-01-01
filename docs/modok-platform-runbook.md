@@ -10,6 +10,14 @@ All commands below are `ops/modok-platform/modok-platform <verb>`, run from the 
 
 **Prerequisite:** a modern bash (>=4). macOS ships `/bin/bash` 3.2 (frozen there since 2006) and `#!/usr/bin/env bash` can resolve to it if Homebrew's bin isn't first on PATH — the installer detects this and re-execs under a capable bash if it can find one, but only if one exists on the machine at all. `brew install bash` once per machine before first use.
 
+**Prerequisite, found real during M4D-R laptop acceptance — check on every machine before a real inference verification, including each Mac mini:** oMLX manages multiple local models with LRU-based eviction, but a model can be configured `"is_pinned": true` in `~/.omlx/model_settings.json`, which makes it permanently resident and defeats that eviction entirely. On a 24 GB machine, one ~26-27B-class 4-bit model already peaks at 21-23 GB (M4.6's own measurement); a second such model can never fit alongside a pinned one, and real inference calls fail with a generic `500`/`502` regardless of which model — the failure looks model-specific (it was first diagnosed as "Qwen-specific" in PR #53/M4D) but isn't; it's whichever model is requested *second*. Check pinning state before assuming a model-specific fault:
+
+```bash
+python3 -c "import json; d=json.load(open('$HOME/.omlx/model_settings.json')); [print(k, '->', v.get('is_pinned')) for k,v in d['models'].items()]"
+```
+
+Unpin anything that doesn't need to stay resident (edit the `is_pinned` value, back up the file first) before concluding a real model-routing failure is an oMLX defect rather than this configuration. See tracking issue #54 and `docs/development-workflow.md`'s M4D-R outcomes for the full real finding.
+
 ---
 
 ## 0. Before touching any machine
@@ -70,19 +78,43 @@ This is configuration-only multi-host support — no distributed inference, mode
 
 ## 4. M4D-R acceptance checklist (overall gate)
 
-- [ ] Installer is repeatable: a second `install` run is a no-op.
-- [ ] Existing M4/M4D test suite remains green (`pytest` at repo root and in `controller/`).
-- [ ] Local inference succeeds through the Bifrost backend.
-- [ ] Accounting is persisted (SQLite) and carries real correlation identifiers.
-- [ ] Message content is confirmed absent from the accounting store itself (`verify_no_content_logging.sh`, not just the config/flag intent).
-- [ ] A simulated gateway/accounting failure cannot result in an unauthorized cloud call (`LLMBudgetUnavailableError`, no call made).
-- [ ] No automatic model substitution (no `fallbacks` body field ever sent).
-- [ ] Pre-existing Quine/oMLX deployments are provably untouched.
-- [ ] No Docker Desktop or PostgreSQL process required for the gateway path.
-- [ ] Configurable remote inference endpoints (both Mac minis) confirmed.
-- [ ] `PRODUCTION_EXECUTION_ENABLED` is still `False`; issue #45 is still open.
-- [ ] No M5 work has begun.
-- [ ] LiteLLM/Docker/PostgreSQL removed from supported deployment dependencies (M4D-R.9, only after the above is confirmed — separate operator authorization required for removing anything already installed on a real machine).
+Per this milestone's own instruction, the three categories below are kept distinct rather than collapsed into one pass/fail — a unit-tested claim and a live-verified one are different strengths of evidence, and deployment acceptance on hardware that hasn't actually been touched is never claimed.
+
+**Live-verified on this dev laptop (real install, real oMLX models, real services — not a fixture):**
+
+- [x] Installer is repeatable: a second real `install` run reported the binary already healthy and took no action.
+- [x] Local inference succeeds through the Bifrost backend — real Gemma ("The capital of France is Paris.") and real Qwen ("The capital of Japan is Tokyo.") both confirmed, after finding and fixing a real oMLX model-pinning fault (see the prerequisite note above).
+- [x] Accounting is persisted (SQLite) and carries real correlation identifiers — confirmed directly against the real `logs.db` row from the real calls above.
+- [x] Message content is confirmed absent from the accounting store itself (`verify_no_content_logging.sh`, run against the real database, not just the config/flag intent).
+- [x] A real (not simulated) gateway/accounting failure could not result in an unauthorized cloud call — an under-provisioned virtual key during implementation produced a real `LLMBudgetUnavailableError`, not a mocked one.
+- [x] Pre-existing Quine/oMLX deployments are provably untouched — both were in the same `stopped`/configured state after the real install as before it.
+- [x] No Docker Desktop or PostgreSQL process required for the gateway path — confirmed via real `health` output throughout.
+- [x] Configurable inference endpoints confirmed (config-driven registration, no hardcoded host/IP in the installer) — but only against endpoints on *this* machine; a genuinely remote second host is the Mac-mini acceptance item below, not claimed here.
+- [x] Backup and restore confirmed — real `backup` on this laptop's actual `~/.modok/bifrost`, real `restore` from that backup, `config.db`/`logs.db` byte-identical before and after, `health` output unchanged.
+- [x] Measured gateway memory — see § Memory measurement below.
+- [x] Existing M4/M4D test suite remains green (root + controller `pytest`) and CI is green on the branch.
+- [x] `PRODUCTION_EXECUTION_ENABLED` is still `False`; issue #45 is still open; no M5 work has begun.
+
+**Unit-tested (hermetic fixtures), not live-exercised against this real install — deliberately not exercised for real, since doing so would require either deliberately breaking the install or fabricating a cloud-call attempt that has no configured route to take:**
+
+- [ ] No automatic model substitution — `complete()` never sends a `fallbacks` body field, for any backend (`LLM-BIFROST-010`, unit-tested); corroborated by observation, not a dedicated adversarial test: every real call made during acceptance either returned the requested model's real answer or a real error, never a silent substitute.
+- [ ] Rollback undoes only the steps a failed run's step log recorded as completed (`DEPLOY-PLATFORM-016`, unit-tested in `tests/test_modok_platform_deployment.py`) — not exercised against this laptop's real, currently-good install, since that would mean deliberately uninstalling it.
+- [ ] No unauthorized cloud calls — true by construction (no cloud-capable backend is configured on this laptop at all, so there is nothing to attempt); `cloud_admission_ceiling`'s enforcement is unit-tested (`LLM-BIFROST-006`), not exercised against a real cloud route.
+
+**Outstanding — Mac-mini deployment acceptance (tracked separately; do not infer from the laptop results above):**
+
+- [ ] Primary Mac mini (M4 Pro, 24 GB): real install, real inference, real memory measurement.
+- [ ] Secondary inference machine (48 GB): real oMLX, registered as a real second Bifrost provider from a genuinely remote host (not localhost) — the first real test of "configurable remote inference endpoints" against an actual second machine.
+- [ ] LiteLLM/Docker/PostgreSQL removed from supported deployment dependencies (M4D-R.9) — only after the above is confirmed, and only with separate, explicit operator authorization to remove anything already installed on a real machine.
+
+### Memory measurement (laptop, real)
+
+| Component | Measurement | Notes |
+|---|---|---|
+| Bifrost, idle | ≈45 MB RSS | `ps -o rss` — trustworthy for a non-GPU-resident process. |
+| Bifrost, one in-flight request | ≈131 MB RSS | Observed during a real request; settles back down afterward. |
+| LiteLLM's equivalent (for comparison, ADR-0013) | 7.75 GB | This is Docker Desktop's own Linux VM **resource allocation** — the fixed tax of running the container runtime *at all*, measured before LiteLLM's own process did any work. ADR-0013 explicitly left LiteLLM's own process footprint **unmeasured in isolation** ("not yet measured... expected to be a modest footprint, low hundreds of MB"). The valid comparison is therefore infrastructure-overhead to infrastructure-overhead (45 MB vs. 7.75 GB), not "Bifrost's process vs. LiteLLM's process" — native Bifrost has no VM tax at all, which is the ~170x figure here; LiteLLM's own low-hundreds-of-MB guess, had it ever been measured, would have been roughly comparable to Bifrost's own process footprint. |
+| oMLX, one model resident | ~15 GB RSS (measured this session) | Unaffected by the gateway replacement — this is oMLX's own model-weight memory, present regardless of which gateway sits in front of it. Consistent with M4.6's prior measurement (21-23 GB peak for one such model). |
 
 ---
 
