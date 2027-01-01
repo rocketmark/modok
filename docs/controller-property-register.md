@@ -237,16 +237,16 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Disposition:** Approved. **Evidence summary:** example-tested (`test_output_truncated_and_redacted`) against a real sandboxed subprocess, not a mocked result object; the pointer-first persistence claim specifically is now also example-tested against a real SQLite write path (`test_save_raises_and_writes_nothing_when_over_byte_ceiling`, `controller/tests/test_work_packet.py`), not assumed from absence.
 - **Residual gaps:** Gap: `save_work_packet`'s bound is enforced on the serialized `WorkPacket` (objective, acceptance criteria, references, etc.), not on a raw `CapabilityResult` directly — no mechanism persists a bare `CapabilityResult` yet, so that narrower claim stays untested until something does. Type: design missing. Disposition: resolve through LID/design if a later milestone persists `CapabilityResult`s directly rather than only as packet references. Owner/revisit trigger: when that mechanism is first built.
 
-## M4D properties (added during M4D — Managed Deployment and Inference Infrastructure)
+## M4D properties (added during M4D — Managed Deployment and Inference Infrastructure; CTRL-PROP-018 rewritten during M4D-R for Bifrost, property unchanged)
 
 ### CTRL-PROP-018: Gateway/accounting failure never silently permits an unmetered or unauthorized cloud call
 
-- **Behavioral segment:** LLM Gateway (diagnostic plane), LiteLLM backend integration
-- **Claim:** If LiteLLM's own accounting/budget check cannot be positively confirmed (not merely "the proxy answers `/health`"), no call proceeds through that backend. Independently of LiteLLM's self-reported state, MODOK's own conservative admission ceiling must also permit a cloud-capable route before it is attempted — LiteLLM's accounting is corroborating evidence, never the sole authority.
-- **Quantifiers:** For every `complete()` call routed through an `accounting="litellm"` backend, for every combination of LiteLLM reachable/unreachable and budget-confirmable/unconfirmable.
+- **Behavioral segment:** LLM Gateway (diagnostic plane), Bifrost backend integration (M4D-R; supersedes M4D's LiteLLM integration — the property itself is unchanged, only the mechanism backing it)
+- **Claim:** If Bifrost's own accounting/budget check cannot be positively confirmed (not merely "the gateway answers `/health`", and not merely "the virtual key's `budgets` array happened to come back empty" — both are treated as unconfirmed, never as "unlimited"), no call proceeds through that backend. Independently of Bifrost's self-reported state, MODOK's own conservative admission ceiling must also permit a cloud-capable route before it is attempted — Bifrost's accounting is corroborating evidence, never the sole authority.
+- **Quantifiers:** For every `complete()` call routed through an `accounting="bifrost"` backend, for every combination of Bifrost reachable/unreachable, quota-endpoint-erroring, and budget-array-empty/confirmable/exhausted.
 - **Property class:** Safety / fail-closed invariant.
-- **Authority:** SPECIFIED — basis: `docs/adr/0012-litellm-optional-gateway-and-postgres-accounting.md`.
-- **Consequence if false:** Unmetered or unauthorized cloud spend proceeds because a health check alone was mistaken for proof of working budget enforcement — exactly the gap this property exists to close, found during M4D's own design review rather than assumed safe.
+- **Authority:** SPECIFIED — basis: `docs/adr/0014-bifrost-native-gateway-supersedes-litellm.md` (supersedes `docs/adr/0012-litellm-optional-gateway-and-postgres-accounting.md`, which established this property for LiteLLM).
+- **Consequence if false:** Unmetered or unauthorized cloud spend proceeds because a health check — or an empty-but-unconfirmed budget array — was mistaken for proof of working budget enforcement. The empty-array ambiguity was found live during M4D-R's own dependency preflight (a virtual key with no budget attached returns the same empty `budgets` array a broken check would), not assumed safe.
 - **Downstream dependencies:** none.
 - **Priority:** High.
 - **Disposition:** Candidate. Evidence design required at the LLM Gateway LLD's M4D section, before code.
