@@ -161,6 +161,22 @@ Each milestone is a separate reviewable increment. The identifiers below are pro
 
 **Pure infrastructure-replacement milestone — no new model authority, no cloud spend, no M5 work, no distributed inference/sharding/new agent architecture.**
 
+### M4C — Bounded Iterative Context Retrieval
+
+**Goal:** Let a worker's `needs_more_context` response retrieve bounded, authorized evidence through the existing capability registry and resume inference, instead of transitioning straight to `BLOCKED` — closing the deferred item `execution.py`'s own M4.4 docstring and `docs/llds/ctrl-execution.md`'s Open Questions already named ("`request_followup_context` exists and works (M3.6), it's just not wired into an automatic retry path yet"). Reuse the existing executor, capability registry, and RETRY_WAIT resumption mechanism; no new executor, no general-purpose agent framework, no dedicated LID engine, no new shell-execution surface, no unnecessary infrastructure dependency. Tracked in #57.
+
+- [ ] M4C.1 Wire `needs_more_context` to resolve the requested evidence through an existing read-only capability (`read_file`, `text_search`, `lid_recall`, `quine_retrieve`) rather than transitioning to `BLOCKED`, reusing `request_followup_context`'s/`compile_context`'s existing resolution logic and path-containment guarantees (CTRL-PROP-012). No new capability, no shell execution.
+- [ ] M4C.2 Persistent, resumable execution state: a new bounded `context_retrieval_count` (separate from `retry_count`) and the accumulated reference pointers needed to resume, stored as pointers only (never content), consistent with the pointer-first run-ledger property (CTRL-PROP-017). Resume through the existing `RETRY_WAIT` -> `EXECUTING` mechanism (or the alternative selected at the HLD design review) — never an in-process loop a crashed controller could silently abandon mid-retrieval.
+- [ ] M4C.3 Independent, configurable limits: retrieval iterations (`MAX_CONTEXT_RETRIEVALS`), work-packet context size (reusing M3.5's token budget/`WorkPacketTooLargeError`, now caught and mapped to a well-characterized `BLOCKED` outcome instead of an uncaught exception), and wall-clock execution time per run. Exhausting any limit fails closed to `BLOCKED` with a specific reason, never an unverified change.
+- [ ] M4C.4 Preserve prefix-cache-friendly prompt construction: retrieved references are appended after the originally-compiled context, never reordered or interleaved, across resumed worker calls for the same run.
+- [ ] M4C.5 Support LID-aware retrieval requests (not only a bare file path), so a worker can navigate to a feature/module's LID record through the existing `lid_recall`/`quine_retrieve` capabilities.
+- [ ] M4C.6 Record retrieval activity and outcomes (requested reference, capability used, resolved/stale/unresolved, byte size — pointers only, never content) in the execution ledger.
+- [ ] M4C.7 Tests: unauthorized retrieval (path escaping the repo), malformed retrieval requests, budget exhaustion (iteration/size/time), repeated identical requests, and interruption/crash recovery mid-retrieval. Hermetic (fixture) coverage distinguished explicitly from live-inference verification and from outstanding Mac-mini-hardware validation.
+
+**Gate:** A fixture issue whose initially-compiled context is deliberately insufficient causes the worker to request additional evidence; the controller retrieves it through an authorized existing capability, records the retrieval in the execution ledger, resumes inference, and the worker produces a patch that passes the existing M4.4 verification workflow end to end — with a crash/restart between retrieval and resumption proven not to lose or duplicate that retrieval. Existing M1-M4D-R regression suites remain green. No new model authority, no cloud spend, no M5 work.
+
+**Builds on M4's execution core (#50) and M3.6's existing retrieval ladder/`request_followup_context` (#48); precedes M5's task decomposition, which M5.3 already anticipates needing "estimated context" per subtask.**
+
 ### M5 — Cloud workers, task decomposition and escalation
 
 **Goal:** Let stronger models plan or solve tasks that exceed local capability, without making every task a cloud request.
