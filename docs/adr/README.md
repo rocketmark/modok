@@ -20,3 +20,5 @@ Numbered, append-only. A *settled* decision is never edited in place — if it c
 | [0012](0012-litellm-optional-gateway-and-postgres-accounting.md) | LiteLLM as an optional gateway backend; Postgres accounting; native platform installer (amends 0002, 0006, 0011) | Superseded by 0014 |
 | [0013](0013-litellm-container-hybrid-deployment.md) | LiteLLM runs containerized; Postgres/Quine/oMLX/MODOK/controller stay native (amends 0012) | Superseded by 0014 |
 | [0014](0014-bifrost-native-gateway-supersedes-litellm.md) | Bifrost as the native gateway backend; SQLite accounting; supersedes LiteLLM/Postgres/Docker (supersedes 0012, 0013; touches 0006) | Accepted |
+| [0015](0015-bounded-iterative-context-retrieval.md) | Bounded iterative context retrieval resumes through the existing RETRY_WAIT edge | Accepted |
+| [0016](0016-cognitive-resource-governance.md) | Configurable resource profiles, assignment-level usage accounting, and a consolidated circuit breaker (amends 0006, 0011, 0014) | Accepted |

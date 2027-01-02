@@ -125,9 +125,9 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Authority:** SPECIFIED — basis: `docs/adr/0006`, `docs/adr/0011`.
 - **Consequence if false:** Unbounded memory pressure on a 24 GB shared machine; unmeasured, unpredictable latency; potential OOM affecting the diagnostic plane too.
 - **Downstream dependencies:** none.
-- **Priority:** Medium (enforced structurally by the lease mechanism — CTRL-PROP-003/004's machinery — rather than needing independent new logic, which lowers its marginal risk).
-- **Disposition:** Candidate. Evidence design required at M4's worker-adapter LLD.
-- **Evidence design:** Required at M4's LLD; a concurrency-stress test is the natural check once a real worker adapter exists.
+- **Priority:** Medium, **raised to High during the M4G review (2027-01-01):** this claim was intended to be "enforced structurally by the lease mechanism," but reviewing the actual checkout for M4G found `acquire_lease`/`release_lease` (`run_ledger.py`) have zero callers outside their own tests — the property is currently false, not merely unevidenced, despite M4/M4C both implicitly relying on the claim being true.
+- **Disposition:** Candidate — **fix scheduled at M4G.5** (`docs/adr/0016-cognitive-resource-governance.md`): wire the existing, already-tested lease functions into `orchestrator.py`'s dispatch path.
+- **Evidence design:** Required at M4G's LLD; a concurrency-stress test (two runs simultaneously reaching `EXECUTING`, confirming only one acquires the lease and the other waits/fails closed) is the check, against the real orchestrator, not a mock of the lease functions.
 
 ### CTRL-PROP-009: Diagnostic-plane independence from the controller
 
@@ -267,6 +267,60 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Disposition:** Approved, evidence design required before this milestone's implementation is considered done (not deferred).
 - **Evidence design:** example-tested against a real `PathEscapeError`-raising request (not merely a mocked rejection), a real `WorkPacketTooLargeError` raised by an actually-oversized accumulated reference set, a real elapsed-time check against a stubbed clock past the wall-clock bound, and a repeated identical request that still increments `context_retrieval_count` rather than looping for free.
 
+## M4G properties (added during M4G — Cognitive Resource Governance)
+
+### CTRL-PROP-020: Assignment-level cumulative budget exhaustion always fails closed to BLOCKED, never bypassed by restart, retry, or a model/backend change
+
+- **Behavioral segment:** `resource_guard` (new), `usage_events`/assignment-budget columns (`run_ledger.py`, M4G)
+- **Claim:** Once a run's reconciled cumulative token or cloud-spend usage meets or exceeds its pinned `resource_profile`'s assignment-level budget, no further worker call, repair attempt, or retrieval is dispatched for that run — it transitions to `BLOCKED: budget_exhausted` instead. This holds across a controller restart (the budget check reads persisted `usage_events`, never in-memory state), across a repair attempt vs. a retrieval vs. a plain completion call (all three contribute to the same cumulative total), and across any model/backend substitution for that run.
+- **Quantifiers:** For every run, at and past its pinned assignment-level token/cloud budget, across any sequence of restarts, retries, retrievals, and backend calls.
+- **Property class:** Safety / fail-closed invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0016-cognitive-resource-governance.md`.
+- **Consequence if false:** An assignment's actual inference/cloud cost could grow without bound across repair attempts, retrievals, and restarts even though each individual M4C-era bound (iterations, size, wall-clock) is separately respected — the specific failure mode this milestone exists to close.
+- **Downstream dependencies:** CTRL-PROP-021 (this property is only as strong as the usage data it reads).
+- **Priority:** High.
+- **Disposition:** Candidate. Evidence design required at M4G's LLD, before M4G's code.
+- **Evidence design:** Required at M4G's LLD. Will need: a real run driven past its configured assignment budget purely through repeated (non-identical) retrieval/repair cycles; a restart injected mid-run confirming the post-restart check still sees the pre-restart cumulative total; a test confirming a retrieval-only run and a repair-only run both contribute to, and can separately exhaust, the same cumulative ceiling.
+
+### CTRL-PROP-021: Missing or unverifiable usage-reconciliation data is treated as budget-exhausted, never as unlimited authorization
+
+- **Behavioral segment:** `reconcile_assignment_usage` (new, M4G)
+- **Claim:** If Bifrost's accounting for a run's correlation identifiers cannot be positively confirmed (unreachable, erroring, or returning a result that cannot be attributed to this run with confidence), the run's resource guard treats that run as budget-exhausted for the purposes of authorizing a further call — it never falls back to "usage unknown, so permit." This mirrors CTRL-PROP-018's existing discipline (an empty/unconfirmed budget signal is never read as "unlimited"), extended from the gateway's per-key check to this milestone's new per-assignment check.
+- **Quantifiers:** For every reconciliation attempt, for every combination of Bifrost reachable/unreachable/erroring/ambiguous-attribution.
+- **Property class:** Safety / fail-closed invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0016-cognitive-resource-governance.md` (extends `docs/adr/0014`'s CTRL-PROP-018 discipline).
+- **Consequence if false:** A Bifrost outage or a correlation-attribution bug would silently convert "budget enforcement is currently broken" into "this assignment has no budget," defeating the entire milestone under exactly the failure condition it's meant to guard against.
+- **Downstream dependencies:** CTRL-PROP-020 depends on this.
+- **Priority:** High.
+- **Disposition:** Candidate. Evidence design required at M4G's LLD.
+- **Evidence design:** A mocked-unreachable Bifrost accounting query still yields a fail-closed guard decision; a mocked response with no rows matching this run's correlation identifiers does the same; neither case is distinguishable, from the guard's decision alone, from an actually-exhausted budget.
+
+### CTRL-PROP-022: Usage reconciliation never double-counts the same underlying Bifrost log row across repeated reconciliation calls or restarts
+
+- **Behavioral segment:** `usage_events` table, `reconcile_assignment_usage` (M4G)
+- **Claim:** Reconciling the same run's usage twice (whether because the orchestrator re-checks the budget at a later boundary, or because the controller restarted between reconciliations) never increases the recorded cumulative usage beyond what the real, distinct Bifrost log rows for that run actually total.
+- **Quantifiers:** For every run, for any number of reconciliation calls, in any order, across any number of restarts.
+- **Property class:** Idempotency invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0016-cognitive-resource-governance.md` (the `UNIQUE` constraint on `usage_events.bifrost_log_id`).
+- **Consequence if false:** An assignment could be reported as budget-exhausted (or, worse, under-counted) purely as an artifact of how many times it happened to be reconciled, rather than how much inference it actually consumed — directly violates this milestone's own "does not double count on recovery" acceptance criterion.
+- **Downstream dependencies:** CTRL-PROP-020.
+- **Priority:** High.
+- **Disposition:** Candidate. Evidence design required at M4G's LLD.
+- **Evidence design:** Reconcile the same run twice in a row with no new Bifrost activity in between — recorded cumulative usage must be byte-for-byte identical; reconcile, restart, reconcile again — same result; a genuinely new Bifrost log row between two reconciliations increases the total by exactly that row's usage, not by more.
+
+### CTRL-PROP-023: A budget extension, pause, or resume is only ever recorded with a human operator on the allowlist as its authorizing actor
+
+- **Behavioral segment:** Operator control CLI (new, M4G), reusing the ADR-0009 authorization gate
+- **Claim:** `budget extend`/`pause`/`resume` never succeeds for a non-human actor (bot, GitHub App, service/controller identity) regardless of allowlist membership — the identical rule CTRL-PROP-005 already establishes for initial run authorization, applied to this new authorizing-event type.
+- **Quantifiers:** For every extension/pause/resume attempt, for every actor type.
+- **Property class:** Authorization / provenance invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0016-cognitive-resource-governance.md`, `docs/adr/0009-revision-specific-authorization.md`.
+- **Consequence if false:** A budget ceiling — the mechanism this entire milestone exists to make authoritative — could be silently raised by the same kind of non-human actor CTRL-PROP-005 already exists to exclude from initial authorization, defeating the guard without ever touching its accounting logic.
+- **Downstream dependencies:** none.
+- **Priority:** High.
+- **Disposition:** Candidate. Evidence design required at M4G's LLD.
+- **Evidence design:** A simulated bot/service-identity extension attempt is rejected identically to how CTRL-PROP-005 already rejects non-human initial authorization; a genuine human-operator extension is recorded with identity, justification, and timestamp and is the only path that changes the enforced ceiling.
+
 ## Residual note
 
-These ten properties from M0/M1, plus seven from M2, are the ones each review round specifically asked to be identified. They are not claimed to be exhaustive — a fuller property-discovery pass belongs with each owning LLD as further milestones add code, per standard MAPS/LID integration (MAPS runs "after a LID map or equivalent understanding exists"). The M1 properties were registered ahead of their code and required evidence design at each owning LLD; the M2 properties were registered alongside already-built, already-tested code, several (CTRL-PROP-013 specifically) verified empirically against this machine before implementation even began, precisely because the claim could not safely be assumed true from documentation or precedent alone. Evidence design for every property remains ordinary tests-first LID sequencing, not something deferred to M6 (which concerns only whether a formal LAPS proof is later built for any of these, a separate and higher bar).
+These ten properties from M0/M1, plus seven from M2, are the ones each review round specifically asked to be identified. They are not claimed to be exhaustive — a fuller property-discovery pass belongs with each owning LLD as further milestones add code, per standard MAPS/LID integration (MAPS runs "after a LID map or equivalent understanding exists"). The M1 properties were registered ahead of their code and required evidence design at each owning LLD; the M2 properties were registered alongside already-built, already-tested code, several (CTRL-PROP-013 specifically) verified empirically against this machine before implementation even began, precisely because the claim could not safely be assumed true from documentation or precedent alone. Evidence design for every property remains ordinary tests-first LID sequencing, not something deferred to M6 (which concerns only whether a formal LAPS proof is later built for any of these, a separate and higher bar). CTRL-PROP-008 (bounded local inference concurrency) was found, during the M4G review, to have been asserted as structurally enforced when it was not actually wired — a reminder that a property's `Disposition` reflects what was last actually checked against the code, not a permanent guarantee once written.
