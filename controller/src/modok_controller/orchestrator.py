@@ -6,7 +6,7 @@ those no-ops with real work (modok_controller.execution) -- compile
 context, invoke the worker, validate, apply, test, with bounded repairs
 resumed through the existing RETRY_WAIT state rather than a new mechanism.
 
-@spec CTRL-ORCH-001 through CTRL-ORCH-009, CTRL-EXEC-009, CTRL-EXEC-010
+@spec CTRL-ORCH-001 through CTRL-ORCH-011, CTRL-EXEC-009, CTRL-EXEC-010
 """
 
 from __future__ import annotations
@@ -138,7 +138,13 @@ def _advance_run(
             _cleanup_run_worktree(run, policy, path=path)
             return
         if exec_result.outcome == "retry":
-            increment_retry_count(run_id, path=path)
+            # @spec CTRL-ORCH-010 (M4C): a context-retrieval retry has
+            # already recorded itself via its own independent counter
+            # (context_retrieval_count) inside run_executing_step -- it
+            # must not also consume retry_count/MAX_REPAIR_ATTEMPTS,
+            # which bounds repair attempts only.
+            if exec_result.counts_as_repair_attempt:
+                increment_retry_count(run_id, path=path)
             transition(run_id, "RETRY_WAIT", reason=exec_result.reason, path=path)
             return
 

@@ -19,6 +19,9 @@ from modok_controller.run_ledger import (
     check_before_execution,
     create_run_from_candidate,
     get_run,
+    increment_context_retrieval_count,
+    load_context_retrievals,
+    record_context_retrieval,
     release_lease,
     transition,
 )
@@ -304,3 +307,128 @@ def test_release_lease_clears_fields(tmp_path):
     release_lease(key, path=path)
 
     assert acquire_lease(key, "worker-b", ttl_seconds=60, path=path) is True
+
+
+# ---------------------------------------------------------------------------
+# Bounded iterative context retrieval (M4C)
+# ---------------------------------------------------------------------------
+
+
+# @spec CTRL-RUN-020
+def test_execution_started_at_set_once_on_first_authorized_to_executing(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _make_run(path)
+    authorize(key, _policy(), _live(), path=path)  # -> AUTHORIZED
+
+    check_before_execution(key, _live(), path=path)  # first AUTHORIZED -> EXECUTING
+    first_started_at = get_run(key, path=path)["execution_started_at"]
+    assert first_started_at is not None
+
+    # A subsequent RETRY_WAIT -> EXECUTING re-entry must not reset it.
+    transition(key, "RETRY_WAIT", path=path)
+    transition(key, "EXECUTING", path=path)
+    check_before_execution(key, _live(), path=path)
+    assert get_run(key, path=path)["execution_started_at"] == first_started_at
+
+
+# @spec CTRL-RUN-021
+def test_increment_context_retrieval_count_is_independent_of_retry_count(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _make_run(path)
+
+    new_value = increment_context_retrieval_count(key, path=path)
+    assert new_value == 1
+    run = get_run(key, path=path)
+    assert run["context_retrieval_count"] == 1
+    assert run["retry_count"] == 0  # unaffected
+
+
+# @spec CTRL-RUN-022
+def test_record_context_retrieval_inserts_pointer_only_row(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _make_run(path)
+
+    record_context_retrieval(key, "helper.py", "read_file", "resolved", byte_size=42, path=path)
+    rows = load_context_retrievals(key, path=path)
+
+    assert len(rows) == 1
+    assert rows[0]["requested_reference"] == "helper.py"
+    assert rows[0]["capability_used"] == "read_file"
+    assert rows[0]["outcome"] == "resolved"
+    assert rows[0]["byte_size"] == 42
+    # Pointer-only (CTRL-PROP-017): no column carries retrieved content.
+    assert set(rows[0].keys()) == {
+        "id", "run_id", "requested_reference", "capability_used", "outcome", "byte_size", "retrieved_at",
+    }
+
+
+# @spec CTRL-RUN-023
+def test_load_context_retrievals_returns_empty_list_not_none(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _make_run(path)
+    assert load_context_retrievals(key, path=path) == []
+
+
+# @spec CTRL-RUN-023
+def test_load_context_retrievals_ordered_first_requested_first(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _make_run(path)
+
+    record_context_retrieval(key, "a.py", "read_file", "resolved", path=path)
+    record_context_retrieval(key, "b.py", "read_file", "unresolved", path=path)
+    record_context_retrieval(key, "c.py", "read_file", "resolved", path=path)
+
+    rows = load_context_retrievals(key, path=path)
+    assert [r["requested_reference"] for r in rows] == ["a.py", "b.py", "c.py"]
+
+
+# @spec CTRL-RUN-024
+def test_existing_database_missing_m4c_columns_is_migrated_with_backup(tmp_path):
+    path = tmp_path / "run_state.db"
+
+    # Simulate a pre-M4C database: create the `runs` table without the
+    # two new columns, by hand, before anything in this module connects.
+    import sqlite3
+
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        """
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY,
+            admission_key TEXT NOT NULL UNIQUE,
+            project_slug TEXT NOT NULL,
+            repo TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            state TEXT NOT NULL,
+            pinned_content_hash TEXT NOT NULL,
+            issue_author TEXT,
+            authorizing_actor TEXT,
+            authorization_evidence TEXT,
+            lease_owner TEXT,
+            lease_expires_at TEXT,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            blocked_reason TEXT
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO runs (run_id, admission_key, project_slug, repo, ticket_id, state, "
+        "pinned_content_hash, created_at, updated_at) VALUES "
+        "('r1', 'k1', 'stagehand', 'rocketmark/stagehand', '1', 'RECEIVED', 'h1', 't', 't')"
+    )
+    conn.commit()
+    conn.close()
+
+    run = get_run("r1", path=path)  # first connection through this module -- triggers migration
+    assert run["context_retrieval_count"] == 0
+    assert run["execution_started_at"] is None
+
+    backup_path = path.with_name(path.name + ".pre-m4c.bak")
+    assert backup_path.exists()
+
+    # Idempotent: a second connection does not re-back-up or re-alter.
+    backup_mtime = backup_path.stat().st_mtime
+    get_run("r1", path=path)
+    assert backup_path.stat().st_mtime == backup_mtime

@@ -56,6 +56,14 @@ LLD: `docs/llds/ctrl-run-ledger.md`
 
 ---
 
+## Bounded iterative context retrieval (M4C)
+
+- [x] **CTRL-RUN-020** [U]: `check_before_execution` shall set `execution_started_at` to the current time on the run's first `AUTHORIZED -> EXECUTING` transition only, and shall leave it unchanged on every subsequent call for the same run, including every `RETRY_WAIT -> EXECUTING` re-entry.
+- [x] **CTRL-RUN-021** [U]: `increment_context_retrieval_count(run_id)` shall increment `runs.context_retrieval_count` by exactly one and return the new value, independent of and without altering `retry_count`.
+- [x] **CTRL-RUN-022** [C]: `record_context_retrieval(run_id, requested_reference, capability_used, outcome, byte_size)` shall insert exactly one row into `context_retrievals`, and shall never write `requested_reference`'s resolved file/LID content to any column (CTRL-PROP-017).
+- [x] **CTRL-RUN-023** [U]: `load_context_retrievals(run_id)` shall return every `context_retrievals` row for that `run_id` in ascending `id` (first-requested-first) order, and an empty sequence, not `None` or a raised error, when none exist.
+- [x] **CTRL-RUN-024** [C]: On an existing `run_state.db` predating M4C (missing `context_retrieval_count`/`execution_started_at`), `_connect` shall take a file-copy backup of the database before running `ALTER TABLE runs ADD COLUMN`, and shall not repeat the backup or the `ALTER TABLE` on a subsequent connection once the columns are present (idempotent, per ADR-0003's "snapshot before any schema migration").
+
 ## Live-state fetch (deferred scope)
 
 - [D] **CTRL-RUN-019**: A real GitHub API implementation of `LiveIssueState` fetching. Deferred — blocked on provisioning the controller's own GitHub bot identity/token (M0 review open item), not a design gap in this LLD. `authorize`/`check_before_execution` take `LiveIssueState` as an injected value and are fully specified and tested independent of how it is obtained.

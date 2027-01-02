@@ -11,20 +11,36 @@ from pathlib import Path
 import pytest
 
 from modok_controller.capability import CapabilityResult
-from modok_controller.context_compiler import CompiledContext, ContextReference
+from modok_controller.context_compiler import CompiledContext, ContextReference, RetrievalOutcome
 from modok_controller.execution import run_executing_step, run_verifying_step
 from modok_controller.worker_adapter import WorkerInvocation
 from modok_controller.worktree import WorktreeHandle
 
 
-def _run(run_id="run-1", project_slug="stagehand", ticket_id="1001", pinned="abc123", retry_count=0):
+def _run(
+    run_id="run-1",
+    project_slug="stagehand",
+    ticket_id="1001",
+    pinned="abc123",
+    retry_count=0,
+    context_retrieval_count=0,
+    execution_started_at=None,
+):
     return {
         "run_id": run_id,
         "project_slug": project_slug,
         "ticket_id": ticket_id,
         "pinned_content_hash": pinned,
         "retry_count": retry_count,
+        "context_retrieval_count": context_retrieval_count,
+        "execution_started_at": execution_started_at,
     }
+
+
+def _no_retrievals_recorded(run_id, **_kw):
+    """Fake load_context_retrievals_fn for tests that don't exercise M4C
+    retrieval accumulation -- no rows recorded yet for this run."""
+    return []
 
 
 def _compiled(references=(), issue_summary="Fix widget"):
@@ -93,6 +109,7 @@ def test_run_executing_step_applies_valid_complete_patch():
         worktree_exists_fn=lambda run_id: False,
         create_worktree_fn=lambda *a, **k: _handle(),
         save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=_no_retrievals_recorded,
     )
 
     assert result.outcome == "advance"
@@ -112,6 +129,7 @@ def test_run_executing_step_retries_on_invalid_model_response():
         worktree_exists_fn=lambda run_id: False,
         create_worktree_fn=lambda *a, **k: _handle(),
         save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=_no_retrievals_recorded,
     )
 
     assert result.outcome == "retry"
@@ -132,6 +150,7 @@ def test_run_executing_step_blocks_when_model_reports_blocked():
         worktree_exists_fn=lambda run_id: False,
         create_worktree_fn=lambda *a, **k: _handle(),
         save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=_no_retrievals_recorded,
     )
 
     assert result.outcome == "blocked"
@@ -139,11 +158,17 @@ def test_run_executing_step_blocks_when_model_reports_blocked():
 
 
 # @spec CTRL-EXEC-007
-def test_run_executing_step_blocks_on_needs_more_context():
+def test_run_executing_step_blocks_on_needs_more_context_when_budget_exhausted():
+    """Revised M4C: needs_more_context blocks only once the retrieval
+    budget (context_retrieval_count >= MAX_CONTEXT_RETRIEVALS) is already
+    exhausted -- see test_run_executing_step_honors_needs_more_context_*
+    below for the below-budget case."""
+    from modok_controller.execution import MAX_CONTEXT_RETRIEVALS
+
     ref = ContextReference(kind="code", path="widget.py", status="resolved", excerpt="x")
 
     result = run_executing_step(
-        _run(),
+        _run(context_retrieval_count=MAX_CONTEXT_RETRIEVALS),
         Path("/repo"),
         compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
         invoke_worker_fn=lambda packet, **_kw: _worker_invocation(
@@ -157,10 +182,236 @@ def test_run_executing_step_blocks_on_needs_more_context():
         worktree_exists_fn=lambda run_id: False,
         create_worktree_fn=lambda *a, **k: _handle(),
         save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=_no_retrievals_recorded,
     )
 
     assert result.outcome == "blocked"
     assert "helper.py" in result.reason
+    assert "budget exhausted" in result.reason
+
+
+# @spec CTRL-EXEC-015
+def test_run_executing_step_honors_needs_more_context_below_budget():
+    ref = ContextReference(kind="code", path="widget.py", status="resolved", excerpt="x")
+    recorded = {}
+
+    def fake_resolve(requested, project_slug, repo_path):
+        return RetrievalOutcome(
+            reference=ContextReference(kind="code", path="helper.py", status="resolved", excerpt="def helper(): ..."),
+            capability_used="read_file",
+            outcome="resolved",
+        )
+
+    def fake_record(run_id, requested_reference, capability_used, outcome, *, byte_size, path):
+        recorded.update(
+            run_id=run_id, requested_reference=requested_reference,
+            capability_used=capability_used, outcome=outcome, byte_size=byte_size,
+        )
+
+    result = run_executing_step(
+        _run(context_retrieval_count=0),
+        Path("/repo"),
+        compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
+        invoke_worker_fn=lambda packet, **_kw: _worker_invocation(
+            _model_response(
+                packet.pinned_commit,
+                completion_status="needs_more_context",
+                requested_path="helper.py",
+                explanation="need helper.py",
+            )
+        ),
+        worktree_exists_fn=lambda run_id: False,
+        create_worktree_fn=lambda *a, **k: _handle(),
+        save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=_no_retrievals_recorded,
+        resolve_retrieval_request_fn=fake_resolve,
+        record_context_retrieval_fn=fake_record,
+        increment_context_retrieval_count_fn=lambda run_id, **k: 1,
+    )
+
+    assert result.outcome == "retry"
+    assert result.counts_as_repair_attempt is False
+    assert "helper.py" in result.reason
+    assert recorded["requested_reference"] == "helper.py"
+    assert recorded["capability_used"] == "read_file"
+    assert recorded["outcome"] == "resolved"
+    assert recorded["byte_size"] == len(b"def helper(): ...")
+
+
+# @spec CTRL-EXEC-016
+def test_run_executing_step_records_duplicate_when_requested_path_already_present():
+    ref = ContextReference(kind="code", path="widget.py", status="resolved", excerpt="x")
+    recorded = {}
+
+    def fake_resolve(requested, project_slug, repo_path):
+        # Resolves to a reference that is already in compiled.references.
+        return RetrievalOutcome(
+            reference=ContextReference(kind="code", path="widget.py", status="resolved", excerpt="x"),
+            capability_used="read_file",
+            outcome="resolved",
+        )
+
+    def fake_record(run_id, requested_reference, capability_used, outcome, *, byte_size, path):
+        recorded["outcome"] = outcome
+
+    result = run_executing_step(
+        _run(context_retrieval_count=0),
+        Path("/repo"),
+        compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
+        invoke_worker_fn=lambda packet, **_kw: _worker_invocation(
+            _model_response(
+                packet.pinned_commit,
+                completion_status="needs_more_context",
+                requested_path="widget.py",
+                explanation="need widget.py again",
+            )
+        ),
+        worktree_exists_fn=lambda run_id: False,
+        create_worktree_fn=lambda *a, **k: _handle(),
+        save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=_no_retrievals_recorded,
+        resolve_retrieval_request_fn=fake_resolve,
+        record_context_retrieval_fn=fake_record,
+        increment_context_retrieval_count_fn=lambda run_id, **k: 1,
+    )
+
+    assert result.outcome == "retry"
+    assert recorded["outcome"] == "duplicate"
+
+
+# @spec CTRL-EXEC-013
+def test_run_executing_step_appends_accumulated_retrievals_after_original_references():
+    original_ref = ContextReference(kind="code", path="widget.py", status="resolved", excerpt="x")
+    retrieved_ref = ContextReference(kind="code", path="helper.py", status="resolved", excerpt="y")
+    seen_packets = []
+
+    def fake_resolve(requested, project_slug, repo_path):
+        assert requested == "helper.py"
+        return RetrievalOutcome(reference=retrieved_ref, capability_used="read_file", outcome="resolved")
+
+    def capturing_invoke_worker(packet, **_kw):
+        seen_packets.append(packet)
+        return _worker_invocation(_model_response(packet.pinned_commit, diff=VALID_DIFF, explanation="done"))
+
+    run_executing_step(
+        _run(),
+        Path("/repo"),
+        compile_context_fn=lambda *a, **k: _compiled(references=(original_ref,)),
+        invoke_worker_fn=capturing_invoke_worker,
+        apply_patch_fn=lambda path, diff, allowed_paths: CapabilityResult(
+            capability_name="apply_patch", status="ok", data={"changed_paths": ["widget.py"]}
+        ),
+        worktree_exists_fn=lambda run_id: False,
+        create_worktree_fn=lambda *a, **k: _handle(),
+        save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=lambda run_id, **k: [
+            {"requested_reference": "helper.py", "outcome": "resolved"}
+        ],
+        resolve_retrieval_request_fn=fake_resolve,
+    )
+
+    assert [r.path for r in seen_packets[0].references] == ["widget.py", "helper.py"]
+
+
+# @spec CTRL-EXEC-017
+def test_run_executing_step_allowed_paths_excludes_retrieved_references():
+    original_ref = ContextReference(kind="code", path="widget.py", status="resolved", excerpt="x")
+    retrieved_ref = ContextReference(kind="code", path="helper.py", status="resolved", excerpt="y")
+    seen_packets = []
+
+    def capturing_invoke_worker(packet, **_kw):
+        seen_packets.append(packet)
+        return _worker_invocation(
+            _model_response(packet.pinned_commit, completion_status="blocked", explanation="x")
+        )
+
+    run_executing_step(
+        _run(),
+        Path("/repo"),
+        compile_context_fn=lambda *a, **k: _compiled(references=(original_ref,)),
+        invoke_worker_fn=capturing_invoke_worker,
+        worktree_exists_fn=lambda run_id: False,
+        create_worktree_fn=lambda *a, **k: _handle(),
+        save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=lambda run_id, **k: [
+            {"requested_reference": "helper.py", "outcome": "resolved"}
+        ],
+        resolve_retrieval_request_fn=lambda *a, **k: RetrievalOutcome(
+            reference=retrieved_ref, capability_used="read_file", outcome="resolved"
+        ),
+    )
+
+    assert seen_packets[0].allowed_paths == ("widget.py",)
+
+
+# @spec CTRL-EXEC-012
+def test_run_executing_step_blocks_when_wallclock_budget_exceeded():
+    import datetime as real_datetime
+
+    from modok_controller.execution import MAX_EXECUTION_WALLCLOCK_SECONDS
+
+    long_ago = (
+        real_datetime.datetime.now(real_datetime.timezone.utc)
+        - real_datetime.timedelta(seconds=MAX_EXECUTION_WALLCLOCK_SECONDS + 60)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    result = run_executing_step(
+        _run(execution_started_at=long_ago),
+        Path("/repo"),
+        compile_context_fn=lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("should not be called -- wall-clock check comes first")
+        ),
+    )
+
+    assert result.outcome == "blocked"
+    assert "wall-clock" in result.reason
+
+
+# @spec CTRL-EXEC-012
+def test_run_executing_step_does_not_block_when_within_wallclock_budget():
+    import datetime as real_datetime
+
+    just_now = real_datetime.datetime.now(real_datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ref = ContextReference(kind="code", path="widget.py", status="resolved", excerpt="x")
+
+    result = run_executing_step(
+        _run(execution_started_at=just_now),
+        Path("/repo"),
+        compile_context_fn=lambda *a, **k: _compiled(references=(ref,)),
+        invoke_worker_fn=lambda packet, **_kw: _worker_invocation(
+            _model_response(packet.pinned_commit, completion_status="blocked", explanation="x")
+        ),
+        worktree_exists_fn=lambda run_id: False,
+        create_worktree_fn=lambda *a, **k: _handle(),
+        save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=_no_retrievals_recorded,
+    )
+
+    assert result.outcome == "blocked"
+    assert result.reason == "model reported blocked: x"
+
+
+# @spec CTRL-EXEC-014
+def test_run_executing_step_blocks_when_work_packet_too_large():
+    # _build_packet isn't independently injectable -- exercise the real
+    # packer with a reference set engineered to actually overflow
+    # TOKEN_BUDGET (60_000 tokens, ~4 chars/token), rather than mocking
+    # WorkPacketTooLargeError's raise site directly.
+    huge_ref = ContextReference(
+        kind="code", path="huge.py", status="resolved", excerpt="x" * 4 * 300_000
+    )
+    result = run_executing_step(
+        _run(),
+        Path("/repo"),
+        compile_context_fn=lambda *a, **k: _compiled(references=(huge_ref,)),
+        load_context_retrievals_fn=_no_retrievals_recorded,
+        worktree_exists_fn=lambda run_id: False,
+        create_worktree_fn=lambda *a, **k: _handle(),
+        invoke_worker_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not be called")),
+    )
+
+    assert result.outcome == "blocked"
+    assert "context size budget exceeded" in result.reason
 
 
 # @spec CTRL-EXEC-004
@@ -180,6 +431,7 @@ def test_run_executing_step_retries_when_apply_fails():
         worktree_exists_fn=lambda run_id: False,
         create_worktree_fn=lambda *a, **k: _handle(),
         save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=_no_retrievals_recorded,
     )
 
     assert result.outcome == "retry"
@@ -202,6 +454,7 @@ def test_run_executing_step_reuses_and_resets_existing_worktree():
         reset_worktree_fn=lambda handle: calls.__setitem__("reset", calls["reset"] + 1),
         create_worktree_fn=lambda *a, **k: calls.__setitem__("create", calls["create"] + 1) or _handle(),
         save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=_no_retrievals_recorded,
     )
 
     assert calls["reset"] == 1
@@ -250,6 +503,7 @@ def test_run_executing_step_retries_when_worker_call_itself_raises():
         worktree_exists_fn=lambda run_id: False,
         create_worktree_fn=lambda *a, **k: _handle(),
         save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=_no_retrievals_recorded,
     )
 
     assert result.outcome == "retry"
@@ -276,6 +530,7 @@ def test_run_executing_step_forwards_run_retry_count_to_invoke_worker():
         worktree_exists_fn=lambda run_id: False,
         create_worktree_fn=lambda *a, **k: _handle(),
         save_work_packet_fn=lambda *a, **k: None,
+        load_context_retrievals_fn=_no_retrievals_recorded,
     )
 
     assert captured["retry_count"] == 2
