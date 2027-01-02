@@ -600,15 +600,22 @@ def test_advance_run_blocks_on_wallclock_via_preflight_check(tmp_path):
         raise AssertionError("should not be called -- wall-clock preflight check comes first")
 
     profile = ResourceProfile(name="tiny-wallclock", max_execution_wallclock_seconds=1)
-    kwargs = dict(
+    base_kwargs = dict(
         path=path,
         modok_call=lambda args: payload,
         live_state_fetch=lambda run: _clean_live(),
-        run_executing_step_fn=exploding_executing_step,
         resource_profile=profile,
     )
 
-    run_cycle("stagehand", _policy(), **kwargs)  # RECEIVED -> AUTHORIZED -> EXECUTING, pins the profile
+    # First call: elapsed time since execution_started_at (just pinned by
+    # this same call) is ~0s, well under the 1s budget -- it legitimately
+    # reaches dispatch, in the SAME _advance_run call that transitions
+    # AUTHORIZED -> EXECUTING (no early return between those two phases).
+    # A harmless fake stands in here; only the SECOND call (below) is the
+    # one actually exercising the wall-clock block.
+    run_cycle(
+        "stagehand", _policy(), run_executing_step_fn=lambda *a, **k: _ALWAYS_ADVANCE, **base_kwargs
+    )
     run_id = sqlite3.connect(str(path)).execute("SELECT run_id FROM runs").fetchone()[0]
 
     # Force execution_started_at far enough in the past to exceed the
@@ -621,7 +628,7 @@ def test_advance_run_blocks_on_wallclock_via_preflight_check(tmp_path):
     conn.commit()
     conn.close()
 
-    run_cycle("stagehand", _policy(), **kwargs)
+    run_cycle("stagehand", _policy(), run_executing_step_fn=exploding_executing_step, **base_kwargs)
 
     run = get_run(run_id, path=path)
     assert run["state"] == "BLOCKED"

@@ -645,3 +645,81 @@ def test_update_assignment_budget_updates_only_the_given_field(tmp_path):
     run2 = get_run(key, path=path)
     assert run2["assignment_token_budget"] == 9999  # unchanged
     assert run2["assignment_cloud_budget_usd"] == 5.0
+
+
+# ---------------------------------------------------------------------------
+# Independent review findings (post-PR-#60 review)
+# ---------------------------------------------------------------------------
+
+
+# @spec CTRL-RUN-035 -- finding 4: a stale extension must not authorize
+# resuming a LATER, unrelated block event.
+def test_stale_budget_extension_does_not_authorize_a_later_unrelated_block(tmp_path):
+    from modok_controller.run_ledger import block_run
+
+    path = tmp_path / "run_state.db"
+    key = _authorized_run(path)
+    check_before_execution(key, _live(), path=path)
+
+    # First exhaustion, extended and resumed -- a genuinely fresh authorization.
+    block_run(key, "budget_exhausted: assignment token budget exhausted (100/100)", path=path)
+    record_budget_extension(key, "extend_tokens", 500, "alice", "first extension", path=path)
+    resume_from_budget_extension(key, path=path)
+    assert get_run(key, path=path)["state"] == "EXECUTING"
+
+    # Second, independent exhaustion -- NO new extension recorded this time.
+    block_run(key, "budget_exhausted: assignment token budget exhausted (500/500)", path=path)
+
+    try:
+        resume_from_budget_extension(key, path=path)
+        assert False, "the FIRST extension must not authorize resuming the SECOND, unrelated block"
+    except InvalidTransitionError:
+        pass
+    assert get_run(key, path=path)["state"] == "BLOCKED"
+
+
+# @spec CTRL-RUN-035
+def test_fresh_budget_extension_after_a_second_block_does_authorize_resumption(tmp_path):
+    from modok_controller.run_ledger import block_run
+
+    path = tmp_path / "run_state.db"
+    key = _authorized_run(path)
+    check_before_execution(key, _live(), path=path)
+
+    block_run(key, "budget_exhausted: assignment token budget exhausted (100/100)", path=path)
+    record_budget_extension(key, "extend_tokens", 500, "alice", "first extension", path=path)
+    resume_from_budget_extension(key, path=path)
+
+    block_run(key, "budget_exhausted: assignment token budget exhausted (500/500)", path=path)
+    record_budget_extension(key, "extend_tokens", 9999, "alice", "second extension", path=path)
+    resume_from_budget_extension(key, path=path)  # authorized by the SECOND (fresh) extension
+
+    assert get_run(key, path=path)["state"] == "EXECUTING"
+
+
+# @spec CTRL-RUN-035 -- same-wall-clock-second collision (the scenario a
+# timestamp-based freshness check would get wrong; rowid-based does not).
+def test_fresh_budget_extension_check_is_immune_to_same_second_timestamp_collisions(tmp_path, monkeypatch):
+    from modok_controller.run_ledger import block_run
+
+    path = tmp_path / "run_state.db"
+    key = _authorized_run(path)
+    check_before_execution(key, _live(), path=path)
+
+    # Freeze _now() so every event in this test lands in the identical
+    # wall-clock second -- exactly what hermetic tests do by default
+    # anyway, made explicit here.
+    monkeypatch.setattr("modok_controller.run_ledger._now", lambda: "2027-01-01T00:00:00Z")
+
+    block_run(key, "budget_exhausted: assignment token budget exhausted (100/100)", path=path)
+    record_budget_extension(key, "extend_tokens", 500, "alice", "first extension", path=path)
+    resume_from_budget_extension(key, path=path)
+
+    block_run(key, "budget_exhausted: assignment token budget exhausted (500/500)", path=path)
+    # No new extension -- same identical timestamp as the first, which a
+    # `created_at >= most_recent_block_at` check would wrongly accept.
+    try:
+        resume_from_budget_extension(key, path=path)
+        assert False, "same-second stale extension must still be rejected"
+    except InvalidTransitionError:
+        pass

@@ -173,7 +173,7 @@ def _advance_run(
         # MAX_REPAIR_ATTEMPTS check -- same semantics for the default
         # profile, plus wall-clock and assignment-usage bounds.
         run = get_run(run_id, path=path)  # resource_profile/budgets may have just been pinned above
-        guard_outcome = check_preflight_limits_fn(run, resource_profile)
+        guard_outcome = check_preflight_limits_fn(run, resource_profile, db_path=path)
         if not guard_outcome.allowed:
             if guard_outcome.terminal == "failed":
                 fail_run(run_id, guard_outcome.reason, path=path)
@@ -226,7 +226,7 @@ def _advance_run(
             # EXECUTING-entry branch above -- a failed verification that
             # would otherwise retry still respects wall-clock/assignment
             # budgets, not only retry_count.
-            guard_outcome = check_preflight_limits_fn(run, resource_profile)
+            guard_outcome = check_preflight_limits_fn(run, resource_profile, db_path=path)
             if not guard_outcome.allowed:
                 if guard_outcome.terminal == "failed":
                     fail_run(run_id, guard_outcome.reason, path=path)

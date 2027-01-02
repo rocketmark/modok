@@ -73,13 +73,25 @@ def check_preflight_limits(
     profile,  # modok_controller.policy.ResourceProfile
     *,
     reconcile_assignment_usage_fn=None,
+    db_path: Path | None = None,
 ) -> GuardOutcome:
     """Called once by _advance_run, before dispatching a worker call for a
     run at EXECUTING (replacing that call site's own bare
     retry_count >= MAX_REPAIR_ATTEMPTS check) and again after a failed
     VERIFYING step (replacing that branch's identical existing check).
     Does not evaluate context-retrieval-specific bounds -- see
-    check_retrieval_limits."""
+    check_retrieval_limits.
+
+    db_path is the run ledger's own SQLite path (same one threaded
+    everywhere else in execution.py/orchestrator.py as `path`/`db_path`)
+    -- forwarded to reconcile_assignment_usage_fn as `run_ledger_db_path`
+    so usage_events is read/written against the SAME database this run
+    actually lives in, not silently against the real default
+    ~/.modok/controller/run_state.db regardless of what the caller
+    passed elsewhere. A prior version of this function omitted this
+    parameter entirely; found and fixed after it caused exactly that --
+    hermetic tests using a temp run ledger still touching the real
+    default path for this one sub-check."""
     if run["retry_count"] >= profile.max_repair_attempts:
         return GuardOutcome(
             allowed=False,
@@ -109,20 +121,59 @@ def check_preflight_limits(
 
     reconcile_fn = reconcile_assignment_usage_fn or reconcile_assignment_usage
     try:
-        totals = reconcile_fn(run["run_id"])
+        totals = reconcile_fn(run["run_id"], run_ledger_db_path=db_path)
     except ReconciliationUnavailableError:
         # @spec CTRL-BUDGET-004, CTRL-PROP-021
         return GuardOutcome(allowed=False, reason="budget_exhausted: assignment usage could not be confirmed")
 
-    if assignment_token_budget is not None and totals.total_tokens >= assignment_token_budget:
+    # @spec CTRL-BUDGET-016, CTRL-PROP-021 (independent review finding 2):
+    # cost data that could not be CONFIRMED (Bifrost's logs table lacked a
+    # recognized cost column for these rows) must never be read as "cost
+    # is zero" when a cloud budget is actually being enforced -- that
+    # would silently convert "unknown spend" into "zero spend, proceed,"
+    # exactly the failure CTRL-PROP-021 exists to rule out. Token counts
+    # are unaffected: M4D-R already live-verified prompt_tokens/
+    # completion_tokens/total_tokens are always populated, so only cost
+    # confirmability is ever in question.
+    if assignment_cloud_budget_usd is not None and not totals.cost_confirmed:
         return GuardOutcome(
-            allowed=False,
-            reason=(
-                f"budget_exhausted: assignment token budget exhausted "
-                f"({totals.total_tokens}/{assignment_token_budget})"
-            ),
+            allowed=False, reason="budget_exhausted: cloud cost data could not be confirmed"
         )
-    if assignment_cloud_budget_usd is not None and totals.cost_usd >= assignment_cloud_budget_usd:
+
+    if assignment_token_budget is not None:
+        # @spec CTRL-BUDGET-017 (independent review finding 1): a HARD
+        # CEILING, not only a post-consumption breaker. Checking
+        # totals.total_tokens alone only ever detects exhaustion AFTER a
+        # call that pushed usage over budget already happened -- the
+        # run's very next dispatch could itself be the one that
+        # overshoots. Reserving this attempt's worst-case cost (the
+        # profile's own active_context_token_budget + reserved_output_
+        # tokens -- the same ceiling _build_packet already enforces on
+        # the request actually sent) before allowing dispatch makes this
+        # a true pre-consumption ceiling for TOKENS specifically: no
+        # dispatch is permitted whose worst case could exceed the budget.
+        worst_case_next_call = profile.active_context_token_budget + profile.reserved_output_tokens
+        if totals.total_tokens + worst_case_next_call >= assignment_token_budget:
+            return GuardOutcome(
+                allowed=False,
+                reason=(
+                    f"budget_exhausted: assignment token budget would be exceeded by the next call "
+                    f"({totals.total_tokens} used + {worst_case_next_call} worst-case "
+                    f"> {assignment_token_budget} budget)"
+                ),
+            )
+
+    if assignment_cloud_budget_usd is not None and totals.cost_usd > assignment_cloud_budget_usd:
+        # NOTE (independent review finding 1, cost half): this remains a
+        # post-consumption breaker, not a pre-consumption ceiling --
+        # documented, not hidden. A single call's real dollar cost isn't
+        # known until Bifrost prices the tokens it actually consumed;
+        # without a configured $/token rate (not part of this milestone)
+        # there is no "worst-case cost" to reserve in advance the way
+        # token counts allow above. `>` (not `>=`) so a genuinely
+        # confirmed $0.00 of real cloud spend against a $0.00 budget
+        # (i.e. local-only usage, correctly reported) never trips --
+        # only spend that actually exceeds the allotted budget does.
         return GuardOutcome(
             allowed=False,
             reason=(
@@ -217,6 +268,13 @@ def reconcile_assignment_usage(
     `path: Path | None = None` / RUN_STATE_PATH already uses throughout
     this codebase."""
     resolved_logs_db_path = logs_db_path if logs_db_path is not None else BIFROST_LOGS_DB_PATH
+    # @spec CTRL-ACCT-007 (independent review finding 2): cost_confirmed
+    # is a property of THIS QUERY (whether Bifrost's logs table had a
+    # recognized cost column to read at all), not of any individual row
+    # -- tracked once per reconcile_assignment_usage call and applied to
+    # every row it records this call, never silently treated as "cost is
+    # zero" when it is actually "cost is unknown" (CTRL-PROP-021).
+    cost_confirmed = True
     try:
         conn = sqlite3.connect(f"file:{resolved_logs_db_path}?mode=ro", uri=True)
         try:
@@ -226,9 +284,7 @@ def reconcile_assignment_usage(
             # confirmed to exist under a stable name at this pinned
             # version (ADR-0014/M4D-R's live verification covered token
             # accounting and content-suppression, not a cost column) --
-            # tried first, falling back to 0.0 cost (never to "unlimited")
-            # rather than assuming a column name this project has not
-            # actually verified. See docs/llds/ctrl-resource-guard.md Open
+            # tried first. See docs/llds/ctrl-resource-guard.md Open
             # Questions.
             try:
                 rows = conn.execute(
@@ -237,6 +293,10 @@ def reconcile_assignment_usage(
                     (run_id,),
                 ).fetchall()
             except sqlite3.OperationalError:
+                # The cost column does not exist at all in this Bifrost
+                # version/schema -- cost is UNCONFIRMED for every row
+                # this call would record, not "confirmed to be zero."
+                cost_confirmed = False
                 rows = [
                     (bifrost_log_id, prompt_tokens, completion_tokens, total_tokens, 0.0)
                     for bifrost_log_id, prompt_tokens, completion_tokens, total_tokens in conn.execute(
@@ -269,6 +329,7 @@ def reconcile_assignment_usage(
             completion_tokens,
             0,
             cost_usd,
+            cost_confirmed=cost_confirmed,
             path=run_ledger_db_path,
         )
 

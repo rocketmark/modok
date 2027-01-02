@@ -88,6 +88,22 @@ def _authorize_operator(run_id: str, operator: str) -> dict:
     return run
 
 
+def _require_state(run: dict, allowed_states: tuple[str, ...]) -> None:
+    """Independent review finding 4: checked BEFORE any mutation in every
+    command below, not only at the final transition call. Without this,
+    a repeated/mistimed invocation (e.g. `budget extend` run twice after
+    the first already resumed the run) would still perform its earlier
+    side effects -- recording a new budget_extensions row,
+    re-pointing the budget ceiling -- before failing only at the last
+    step (the transition itself). Checking state first makes a
+    no-op-or-error outcome genuinely a no-op: zero mutation, not a
+    partial one."""
+    if run["state"] not in allowed_states:
+        raise SystemExit(
+            f"run {run['run_id']} is at state {run['state']!r}; expected one of {allowed_states}"
+        )
+
+
 @cli.group("budget")
 def budget_group() -> None:
     """Inspect or extend a run's resource budget (M4G)."""
@@ -125,7 +141,8 @@ def budget_extend_cmd(run_id: str, tokens: int | None, cloud_usd: float | None, 
     the run isn't currently resumable (CTRL-RUN-030)."""
     if (tokens is None) == (cloud_usd is None):
         raise SystemExit("specify exactly one of --tokens or --cloud-usd")
-    _authorize_operator(run_id, operator)
+    run = _authorize_operator(run_id, operator)
+    _require_state(run, ("BLOCKED",))
 
     extension_type = "extend_tokens" if tokens is not None else "extend_cloud_usd"
     amount = tokens if tokens is not None else cloud_usd
@@ -144,7 +161,8 @@ def budget_extend_cmd(run_id: str, tokens: int | None, cloud_usd: float | None, 
 @click.option("--reason", "justification", required=True, help="Why this run is being paused.")
 def pause_cmd(run_id: str, operator: str, justification: str) -> None:
     """@spec CTRL-BUDGET-014."""
-    _authorize_operator(run_id, operator)
+    run = _authorize_operator(run_id, operator)
+    _require_state(run, ("AUTHORIZED", "EXECUTING"))
     block_run(run_id, "paused_by_operator")
     record_budget_extension(run_id, "resume", None, operator, justification)
     click.echo(f"run {run_id} paused by {operator}")
@@ -155,7 +173,8 @@ def pause_cmd(run_id: str, operator: str, justification: str) -> None:
 @click.option("--operator", required=True, help="GitHub login; must be an approved human operator.")
 def resume_cmd(run_id: str, operator: str) -> None:
     """@spec CTRL-BUDGET-015."""
-    _authorize_operator(run_id, operator)
+    run = _authorize_operator(run_id, operator)
+    _require_state(run, ("BLOCKED",))
     resume_from_budget_extension(run_id)
     run = get_run(run_id)
     click.echo(f"run {run_id} resumed: state={run['state']}")

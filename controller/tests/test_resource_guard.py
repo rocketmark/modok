@@ -27,6 +27,14 @@ def _profile(**overrides):
         max_execution_wallclock_seconds=1800,
         assignment_token_budget=None,
         assignment_cloud_budget_usd=None,
+        # 0, not ResourceProfile's own 32_000/4_000 dataclass defaults --
+        # these two feed the worst-case-reservation check (CTRL-BUDGET-017,
+        # finding 1). Tests not specifically exercising that check use
+        # small assignment_token_budget values (100, 1000) that would be
+        # spuriously tripped by a 36_000-token worst-case reservation
+        # otherwise; tests that DO exercise it override these explicitly.
+        active_context_token_budget=0,
+        reserved_output_tokens=0,
     )
     defaults.update(overrides)
     return ResourceProfile(**defaults)
@@ -68,7 +76,7 @@ def test_preflight_blocks_on_wallclock_without_reaching_usage_check():
 
     called = {"n": 0}
 
-    def exploding_reconcile(run_id):
+    def exploding_reconcile(run_id, **_kw):
         called["n"] += 1
         raise AssertionError("should not be called -- wall-clock check comes first")
 
@@ -89,7 +97,7 @@ def test_preflight_blocks_on_wallclock_without_reaching_usage_check():
 def test_preflight_skips_reconciliation_entirely_when_no_assignment_budget_configured():
     called = {"n": 0}
 
-    def exploding_reconcile(run_id):
+    def exploding_reconcile(run_id, **_kw):
         called["n"] += 1
         raise AssertionError("should not be called -- no assignment budget configured")
 
@@ -110,7 +118,7 @@ def test_preflight_blocks_when_reconciled_token_usage_meets_budget():
     outcome = check_preflight_limits(
         _run(assignment_token_budget=100),
         _profile(),
-        reconcile_assignment_usage_fn=lambda run_id: UsageTotals(tokens_prompt=60, tokens_completion=40),
+        reconcile_assignment_usage_fn=lambda run_id, **_kw: UsageTotals(tokens_prompt=60, tokens_completion=40),
     )
 
     assert outcome.allowed is False
@@ -126,7 +134,7 @@ def test_preflight_blocks_when_reconciled_cloud_cost_meets_budget():
     outcome = check_preflight_limits(
         _run(assignment_cloud_budget_usd=1.0),
         _profile(),
-        reconcile_assignment_usage_fn=lambda run_id: UsageTotals(cost_usd=1.5),
+        reconcile_assignment_usage_fn=lambda run_id, **_kw: UsageTotals(cost_usd=1.5),
     )
 
     assert outcome.allowed is False
@@ -135,7 +143,7 @@ def test_preflight_blocks_when_reconciled_cloud_cost_meets_budget():
 
 # @spec CTRL-BUDGET-004, CTRL-PROP-021
 def test_preflight_treats_reconciliation_failure_as_exhausted_never_unlimited():
-    def raising_reconcile(run_id):
+    def raising_reconcile(run_id, **_kw):
         raise ReconciliationUnavailableError("logs.db unreachable")
 
     outcome = check_preflight_limits(
@@ -155,7 +163,7 @@ def test_preflight_allows_when_every_check_passes():
     outcome = check_preflight_limits(
         _run(assignment_token_budget=1000),
         _profile(),
-        reconcile_assignment_usage_fn=lambda run_id: UsageTotals(tokens_prompt=10, tokens_completion=10),
+        reconcile_assignment_usage_fn=lambda run_id, **_kw: UsageTotals(tokens_prompt=10, tokens_completion=10),
     )
 
     assert outcome == GuardOutcome(allowed=True)
@@ -395,3 +403,102 @@ def test_record_usage_event_is_idempotent_on_bifrost_log_id(tmp_path):
     record_usage_event("run-1", 42, 10, 10, 0, 0.01, path=ledger_db)
     record_usage_event("run-1", 42, 10, 10, 0, 0.01, path=ledger_db)
     assert load_usage_totals("run-1", path=ledger_db).total_tokens == 20
+
+
+# ---------------------------------------------------------------------------
+# Independent review findings (post-PR-#60 review)
+# ---------------------------------------------------------------------------
+
+
+# @spec CTRL-BUDGET-017 -- finding 1: hard ceiling, not post-consumption-only
+def test_preflight_blocks_before_dispatch_when_next_call_could_exceed_budget():
+    """Current usage (900) is still BELOW budget (1000) -- a pure
+    post-consumption breaker would allow this call, only catching the
+    overshoot on the call AFTER it. The worst-case reservation
+    (active_context_token_budget + reserved_output_tokens = 150) pushes
+    900+150=1050 over 1000, so this call must be refused BEFORE
+    dispatch, not after."""
+    from modok_controller.run_ledger import UsageTotals
+
+    profile = _profile(active_context_token_budget=100, reserved_output_tokens=50)
+    run = _run(assignment_token_budget=1000)
+
+    outcome = check_preflight_limits(
+        run, profile, reconcile_assignment_usage_fn=lambda run_id, **_kw: UsageTotals(tokens_prompt=900)
+    )
+
+    assert outcome.allowed is False
+    assert "would be exceeded by the next call" in outcome.reason
+
+
+# @spec CTRL-BUDGET-017
+def test_preflight_allows_when_next_call_worst_case_still_fits():
+    from modok_controller.run_ledger import UsageTotals
+
+    profile = _profile(active_context_token_budget=100, reserved_output_tokens=50)
+    run = _run(assignment_token_budget=1000)
+
+    outcome = check_preflight_limits(
+        run, profile, reconcile_assignment_usage_fn=lambda run_id, **_kw: UsageTotals(tokens_prompt=800)
+    )
+
+    assert outcome.allowed is True  # 800 + 150 = 950, still under 1000
+
+
+# @spec CTRL-PROP-021 -- finding 2: unconfirmed cost must never read as zero
+def test_preflight_blocks_when_cost_is_unconfirmed_and_cloud_budget_configured():
+    from modok_controller.run_ledger import UsageTotals
+
+    outcome = check_preflight_limits(
+        _run(assignment_cloud_budget_usd=5.0),
+        _profile(),
+        reconcile_assignment_usage_fn=lambda run_id, **_kw: UsageTotals(cost_usd=0.0, cost_confirmed=False),
+    )
+
+    assert outcome.allowed is False
+    assert "could not be confirmed" in outcome.reason
+
+
+# @spec CTRL-PROP-021 -- unconfirmed cost is irrelevant when no cloud budget is configured
+def test_preflight_allows_unconfirmed_cost_when_no_cloud_budget_configured():
+    from modok_controller.run_ledger import UsageTotals
+
+    outcome = check_preflight_limits(
+        _run(assignment_token_budget=1000),
+        _profile(),
+        reconcile_assignment_usage_fn=lambda run_id, **_kw: UsageTotals(
+            tokens_prompt=10, tokens_completion=10, cost_usd=0.0, cost_confirmed=False
+        ),
+    )
+
+    assert outcome.allowed is True
+
+
+# Cost comparison uses > not >= -- a genuinely confirmed $0 of real
+# spend against a $0 budget (pure local usage, correctly reported) must
+# never trip; only spend that actually exceeds the budget does.
+def test_preflight_does_not_block_confirmed_zero_cost_against_zero_budget():
+    from modok_controller.run_ledger import UsageTotals
+
+    outcome = check_preflight_limits(
+        _run(assignment_cloud_budget_usd=0.0),
+        _profile(),
+        reconcile_assignment_usage_fn=lambda run_id, **_kw: UsageTotals(
+            tokens_prompt=10, tokens_completion=10, cost_usd=0.0, cost_confirmed=True
+        ),
+    )
+
+    assert outcome.allowed is True
+
+
+def test_preflight_blocks_any_positive_cost_against_zero_budget():
+    from modok_controller.run_ledger import UsageTotals
+
+    outcome = check_preflight_limits(
+        _run(assignment_cloud_budget_usd=0.0),
+        _profile(),
+        reconcile_assignment_usage_fn=lambda run_id, **_kw: UsageTotals(cost_usd=0.01, cost_confirmed=True),
+    )
+
+    assert outcome.allowed is False
+    assert "cloud budget exhausted" in outcome.reason

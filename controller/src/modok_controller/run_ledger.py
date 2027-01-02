@@ -158,11 +158,17 @@ def _connect(path: Path | None) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS usage_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             run_id TEXT NOT NULL,
-            bifrost_log_id INTEGER NOT NULL UNIQUE,
+            -- TEXT, not INTEGER: live verification found Bifrost's own
+            -- `logs.id` is a UUID string (`varchar(255)`), not an
+            -- autoincrement integer -- corrected after a real call
+            -- against real Bifrost, not assumed from the documented
+            -- column list alone.
+            bifrost_log_id TEXT NOT NULL UNIQUE,
             tokens_prompt INTEGER NOT NULL DEFAULT 0,
             tokens_completion INTEGER NOT NULL DEFAULT 0,
             tokens_reasoning INTEGER NOT NULL DEFAULT 0,
             cost_usd REAL NOT NULL DEFAULT 0.0,
+            cost_confirmed INTEGER NOT NULL DEFAULT 1,
             recorded_at TEXT NOT NULL
         )
         """
@@ -179,6 +185,13 @@ def _connect(path: Path | None) -> sqlite3.Connection:
             amount REAL,
             authorized_by TEXT NOT NULL,
             justification TEXT NOT NULL,
+            -- The run_transitions.rowid of the specific BLOCKED transition
+            -- this extension authorizes resuming past -- NULL if the run
+            -- was not BLOCKED at record time. Anchoring to a rowid, not a
+            -- second-granularity timestamp, avoids a same-second collision
+            -- between two distinct BLOCKED events wrongly validating each
+            -- other's extension (independent review finding 4).
+            authorizes_block_rowid INTEGER,
             created_at TEXT NOT NULL
         )
         """
@@ -605,6 +618,15 @@ class UsageTotals:
     tokens_completion: int = 0
     tokens_reasoning: int = 0
     cost_usd: float = 0.0
+    # True only when EVERY usage_events row reconciled for this run
+    # carried a confirmed cost figure (Bifrost's logs table had a
+    # recognized cost column for that row) -- False if even one row's
+    # cost could not be confirmed (independent review finding 2,
+    # CTRL-PROP-021). cost_usd is a best-effort numeric placeholder
+    # (0.0) in the unconfirmed case -- resource_guard.check_preflight_
+    # limits must check cost_confirmed before ever comparing cost_usd
+    # against a configured cloud budget, never trust the number alone.
+    cost_confirmed: bool = True
 
     @property
     def total_tokens(self) -> int:
@@ -614,12 +636,13 @@ class UsageTotals:
 # @spec CTRL-RUN-027
 def record_usage_event(
     run_id: str,
-    bifrost_log_id: int,
+    bifrost_log_id: str,
     tokens_prompt: int,
     tokens_completion: int,
     tokens_reasoning: int,
     cost_usd: float,
     *,
+    cost_confirmed: bool = True,
     path: Path | None = None,
 ) -> None:
     """INSERT OR IGNORE on bifrost_log_id's UNIQUE constraint -- a
@@ -633,9 +656,13 @@ def record_usage_event(
     try:
         conn.execute(
             "INSERT OR IGNORE INTO usage_events "
-            "(run_id, bifrost_log_id, tokens_prompt, tokens_completion, tokens_reasoning, cost_usd, recorded_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (run_id, bifrost_log_id, tokens_prompt, tokens_completion, tokens_reasoning, cost_usd, _now()),
+            "(run_id, bifrost_log_id, tokens_prompt, tokens_completion, tokens_reasoning, cost_usd, "
+            "cost_confirmed, recorded_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                run_id, bifrost_log_id, tokens_prompt, tokens_completion, tokens_reasoning, cost_usd,
+                1 if cost_confirmed else 0, _now(),
+            ),
         )
         conn.commit()
     finally:
@@ -645,17 +672,22 @@ def record_usage_event(
 # @spec CTRL-RUN-028
 def load_usage_totals(run_id: str, *, path: Path | None = None) -> UsageTotals:
     """Sum across every usage_events row for this run_id -- a zero-valued
-    UsageTotals, never None or a raised error, when none exist yet."""
+    UsageTotals, never None or a raised error, when none exist yet.
+    cost_confirmed is True only when EVERY row for this run has
+    cost_confirmed=1 (MIN aggregates to 1 only if no row is 0) --
+    @spec CTRL-RUN-034, independent review finding 2."""
     conn = _connect(path)
     try:
         row = conn.execute(
             "SELECT COALESCE(SUM(tokens_prompt), 0), COALESCE(SUM(tokens_completion), 0), "
-            "COALESCE(SUM(tokens_reasoning), 0), COALESCE(SUM(cost_usd), 0.0) "
+            "COALESCE(SUM(tokens_reasoning), 0), COALESCE(SUM(cost_usd), 0.0), "
+            "COALESCE(MIN(cost_confirmed), 1) "
             "FROM usage_events WHERE run_id = ?",
             (run_id,),
         ).fetchone()
         return UsageTotals(
-            tokens_prompt=row[0], tokens_completion=row[1], tokens_reasoning=row[2], cost_usd=row[3]
+            tokens_prompt=row[0], tokens_completion=row[1], tokens_reasoning=row[2], cost_usd=row[3],
+            cost_confirmed=bool(row[4]),
         )
     finally:
         conn.close()
@@ -702,23 +734,66 @@ def record_budget_extension(
     overwritten or deleted. `authorized_by` is trusted by this function as
     already-verified (the CLI layer, modok_controller.cli, is responsible
     for the is_authorized_actor/allowlist check -- CTRL-BUDGET-011 --
-    before ever calling this)."""
+    before ever calling this).
+
+    Stamps authorizes_block_rowid with the run's CURRENT most-recent
+    BLOCKED transition's rowid (NULL if the run is not currently
+    BLOCKED) -- this is what ties the extension to the specific
+    exhaustion it addresses, read at record time, not at resume time
+    (CTRL-RUN-035, independent review finding 4)."""
     conn = _connect(path)
     try:
+        run_row = conn.execute("SELECT state FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        block_rowid = None
+        if run_row is not None and run_row[0] == "BLOCKED":
+            block_row = conn.execute(
+                "SELECT rowid FROM run_transitions WHERE run_id = ? AND to_state = 'BLOCKED' "
+                "ORDER BY rowid DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            block_rowid = block_row[0] if block_row else None
         conn.execute(
             "INSERT INTO budget_extensions "
-            "(run_id, extension_type, amount, authorized_by, justification, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (run_id, extension_type, amount, authorized_by, justification, _now()),
+            "(run_id, extension_type, amount, authorized_by, justification, authorizes_block_rowid, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (run_id, extension_type, amount, authorized_by, justification, block_rowid, _now()),
         )
         conn.commit()
     finally:
         conn.close()
 
 
-def _has_budget_extension(conn: sqlite3.Connection, run_id: str) -> bool:
+def _most_recent_block_rowid(conn: sqlite3.Connection, run_id: str) -> int | None:
+    """rowid of this run's most recent transition INTO BLOCKED, or None
+    if it was never BLOCKED (shouldn't happen when this is called, but
+    never assumed). rowid, not a timestamp, so two BLOCKED events
+    recorded in the same wall-clock second (routine in hermetic tests,
+    possible live) are still unambiguously ordered."""
     row = conn.execute(
-        "SELECT 1 FROM budget_extensions WHERE run_id = ? LIMIT 1", (run_id,)
+        "SELECT rowid FROM run_transitions WHERE run_id = ? AND to_state = 'BLOCKED' "
+        "ORDER BY rowid DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def _has_fresh_budget_extension(conn: sqlite3.Connection, run_id: str, current_block_rowid: int | None) -> bool:
+    """@spec CTRL-RUN-035 (independent review finding 4): a budget_
+    extensions row authorizes resumption only if its own
+    authorizes_block_rowid exactly matches the run's CURRENT most-recent
+    BLOCKED transition -- never a stale row left over from a PRIOR,
+    already-resolved block event. Without this, a run blocked a second
+    time for an unrelated reason could be resumed by replaying an old
+    authorization nobody intended to cover this new exhaustion.
+    `current_block_rowid=None` (no BLOCKED transition on record at all)
+    requires any row to exist, preserving the pre-fix behavior for that
+    edge case rather than vacuously failing it."""
+    if current_block_rowid is None:
+        row = conn.execute("SELECT 1 FROM budget_extensions WHERE run_id = ? LIMIT 1", (run_id,)).fetchone()
+        return row is not None
+    row = conn.execute(
+        "SELECT 1 FROM budget_extensions WHERE run_id = ? AND authorizes_block_rowid = ? LIMIT 1",
+        (run_id, current_block_rowid),
     ).fetchone()
     return row is not None
 
@@ -727,16 +802,25 @@ def _has_budget_extension(conn: sqlite3.Connection, run_id: str) -> bool:
 def resume_from_budget_extension(run_id: str, *, path: Path | None = None) -> None:
     """The one narrowly-gated path to the BLOCKED -> EXECUTING edge
     (ADR-0016's correction to its own Decision 1). Requires, checked here
-    rather than trusted from the caller: the run's blocked_reason is a
-    member of RESUMABLE_BLOCKED_REASON_PREFIXES, and at least one budget_extensions
-    row exists for this run_id. Revocation/stale-authorization BLOCKED
-    runs have no path here and remain exactly as unresumable as
+    rather than trusted from the caller: the run is currently in state
+    BLOCKED, its blocked_reason is a member of
+    RESUMABLE_BLOCKED_REASON_PREFIXES, and a budget_extensions row exists
+    whose authorizes_block_rowid matches this run's CURRENT most-recent
+    transition into BLOCKED (CTRL-RUN-035 -- never a stale row from a
+    prior, already-resolved block). Revocation/stale-authorization
+    BLOCKED runs have no
+    path here and remain exactly as unresumable as
     docs/llds/ctrl-run-ledger.md already documents. Raises
     InvalidTransitionError (the existing exception, not a new one) if
-    either precondition fails."""
+    any precondition fails -- no partial mutation, since this function
+    itself writes nothing but the final transition."""
     run = get_run(run_id, path=path)
     if run is None:
         raise InvalidTransitionError(f"no such run: {run_id}")
+    if run["state"] != "BLOCKED":
+        raise InvalidTransitionError(
+            f"resume_from_budget_extension: run {run_id} is at state {run['state']!r}, not BLOCKED"
+        )
     blocked_reason = run["blocked_reason"] or ""
     if not blocked_reason.startswith(RESUMABLE_BLOCKED_REASON_PREFIXES):
         raise InvalidTransitionError(
@@ -745,9 +829,11 @@ def resume_from_budget_extension(run_id: str, *, path: Path | None = None) -> No
         )
     conn = _connect(path)
     try:
-        if not _has_budget_extension(conn, run_id):
+        current_block_rowid = _most_recent_block_rowid(conn, run_id)
+        if not _has_fresh_budget_extension(conn, run_id, current_block_rowid):
             raise InvalidTransitionError(
-                f"resume_from_budget_extension: no authorized budget_extensions record for run {run_id}"
+                f"resume_from_budget_extension: no authorized budget_extensions record for run "
+                f"{run_id} since its most recent BLOCKED transition"
             )
     finally:
         conn.close()

@@ -51,6 +51,8 @@ Critical invariants for all of the above are identified in `docs/controller-prop
 - **Does not change MODOK's own Non-Goals.** The diagnostic plane's prohibition on being "a generalized workflow engine" is unchanged *for that plane* — this document is the workflow engine that statement always implicitly excluded, built as its own plane rather than smuggled into the diagnostic plane's process.
 - **APTrace stays out of scope.** No part of this design depends on or touches APTrace; a future adapter may reuse the capability interface this HLD eventually specifies for capabilities (M2+), but that is not a dependency of anything described here.
 
+**Note on future reuse (recorded here for durability):** M4G's resource-governance substrate (resource profiles, `usage_events`/reconciliation, the `resource_guard` circuit breakers, the operator control surface) is intended to be reused, not duplicated, by MODOK's forthcoming OODA-loop execution design — a future OODA controller should consume this substrate as its own resource governance rather than growing a second, parallel loop-governance subsystem with its own budgets/accounting/circuit-breakers. See `docs/llds/ctrl-resource-guard.md`'s own "Future reuse: OODA execution design" note and `MODOK-Evolution-Plan.md`'s M4G section.
+
 ## System Design
 
 ```text
