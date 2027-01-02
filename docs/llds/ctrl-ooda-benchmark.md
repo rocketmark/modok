@@ -2,53 +2,72 @@
 
 ## Context and Design Philosophy
 
-`docs/adr/0017`'s original framing risked answering only "does the new mechanism fire" rather than "does MODOK provide measurable engineering value." The operator's independent review asked for something stronger: M4F.0 must establish both MODOK's existing baseline *and* a meaningful ordinary-repository-exploration baseline, under comparable tasks/models/budgets/verification, and M4F.3 must determine whether MODOK provides measurable value, not merely whether M4F.2's circuit fires.
-
-**Investigated, not assumed:** a single MODOK-with-the-feature-on-vs-off comparison would show M4F.2's own incremental effect, but would not speak to whether MODOK's *existing* structured approach (context compiler, work packet, retrieval ladder) is itself providing value over a simpler approach — exactly the broader question the operator's review raised. Building a full, independent "generic coding agent" comparator, on the other hand, would need new infrastructure (unrestricted exploration, a separate harness identity) this milestone's own scope constraints rule out. The design below resolves this with a **three-arm comparison**, reusing only existing capabilities, run as a benchmarking harness (analogous to M4.6's `modok-controller benchmark` command) — never part of the production controller's runtime path.
+`docs/adr/0017`'s original framing risked answering only "does the new mechanism fire" rather than "does MODOK provide measurable engineering value." The operator's independent review asked for something stronger, across two rounds: round 1 established the three-arm design below; round 2 found and closed five validity gaps in that design — a credible (not handicapped) comparator, equivalent scoring across arms, pinned conditions, corpus-before-behavior-change sequencing, a real-ticket component, and honest negative/inconclusive reporting.
 
 ## Three-arm design
 
-All three arms run the **same fixture ticket set**, the **same underlying model** (via the same oMLX/Bifrost backend), the **same resource profile** (repair attempts, wall-clock, token budget), and are scored against the **same verification command** (`pytest`, full suite, unmodified) — satisfying "comparable tasks, models, resource budgets and verification criteria" directly, by construction rather than by separate calibration.
+All three arms run the **same fixture/ticket corpus**, the **same underlying model** (via the same oMLX/Bifrost backend, same model identifier, same sampling parameters — e.g. `temperature=0.0`, unchanged from M4.6's own finding that this matters for reproducibility), the **same resource profile** (repair attempts, wall-clock, token budget), and are scored against the **same verification command** (`pytest --junitxml=...`, full suite, unmodified) — satisfying "comparable tasks, models, resource budgets and verification criteria" by construction.
 
-| Arm | Context construction | Re-orientation on verification failure |
-|---|---|---|
-| **A — Ordinary exploration** | No work packet, no LID-anchor resolution. The worker is given the ticket's objective text and the *existing* `read_file`/`text_search`/`git_diff` capabilities directly, with no curated reference set — it must locate relevant files itself, within the same iteration/wall-clock bounds M4C/M4G already define. | None — a `VERIFYING` failure redispatches unchanged, as it always has. |
-| **B — MODOK today (pre-M4F.2)** | The existing context compiler/work packet/retrieval ladder (M3/M4C), unchanged. | None — M4F.2's mechanism disabled for this arm. |
-| **C — MODOK + M4F.2** | Identical to Arm B. | M4F.2's contradiction-triggered re-orientation active. |
+| Arm | Context construction | Writable scope | Re-orientation on verification failure |
+|---|---|---|---|
+| **A — Ordinary exploration** | No work packet, no LID-anchor resolution. The worker receives the ticket's objective text, its acceptance criteria, and an explicit statement of the verification command — identical information to arms B/C minus the curated reference set — plus the *existing* `read_file`/`text_search`/`git_diff` capabilities to explore freely. | The run's own worktree root (the same isolation boundary every other run already has — CTRL-PROP-012/015, unchanged) — **not** artificially narrowed to a pre-filtered subset, so Arm A is never handicapped relative to what a person reaching for these same tools would actually have. | None — a `VERIFYING` failure redispatches unchanged, as it always has. |
+| **B — MODOK today (pre-M4F.2)** | The existing context compiler/work packet/retrieval ladder (M3/M4C), unchanged. | `_allowed_paths_from(compiled)` — the same existing derivation. | None — M4F.2's mechanism disabled. |
+| **C — MODOK + M4F.2** | Identical to Arm B. | Identical to Arm B. | Active. |
 
-- **(B) vs (A)** isolates the value of MODOK's *existing* structured context approach, independent of anything M4F adds.
-- **(C) vs (B)** isolates M4F.2's own incremental value — the comparison the original proposal limited itself to.
-- **(C) vs (A)** is the total, end-to-end value claim: does MODOK, as extended by this milestone, meaningfully outperform a worker simply turned loose on the repository with the same tools and the same budget.
+**Credibility of Arm A (independent-review finding, round 2):** the round-1 design was checked for unintended handicaps and revised — Arm A is given the *same* objective, acceptance-criteria text, and verification-command knowledge as B/C (the only difference is how initial *reference material* is assembled, not what the worker is told to do or verify against), and its writable scope is the full worktree, not a narrowed slice. It reuses `orchestrator._advance_run`/`run_executing_step`/`run_verifying_step` **unchanged** — only `_build_packet`'s input (which references get compiled into the packet) differs, via a swapped packet-construction function, not a new execution loop. **This keeps Arm A from requiring a separate agent framework**: it is the same state machine, the same capability registry, the same worker contract, with one different upstream context-assembly step.
 
-**Explicitly not built:** a new capability type for Arm A (it reuses the existing three read-only capabilities exactly as registered); a new resource-governance path (all three arms resolve the same `ResourceProfile`, unchanged); a persistent "benchmark mode" flag in the production controller (the harness constructs and drives these three run configurations itself, the same way `modok-controller benchmark` already drives real runs for measurement purposes without becoming a new production code path).
+**Equivalent scoring across arms (independent-review finding, round 2):** verified-completion for every arm uses the *identical* check — `parse_junit_outcome`'s positive pass confirmation for the ticket's specific targeted test (`docs/llds/ctrl-ooda-decision.md`), never a looser check for Arm A just because it lacks an `ooda_decisions` row. Arm A still runs with `--junitxml` enabled (the same additive flag) so the same positive-confirmation machinery applies without modification.
+
+**Pinned conditions (independent-review finding, round 2):** before any arm is dispatched, the harness asserts all three resolve to the *same* `ResourceProfile` object, the *same* pinned base revision (`pinned_commit`), and the *same* model-invocation parameters (model identifier, temperature, any other sampling parameter the gateway accepts) — any divergence fails the benchmark run outright rather than silently producing an uncontrolled comparison.
+
+## Benchmark corpus (independent-review finding, round 2)
+
+**Sequencing:** the corpus — which tickets, how many, which defect classes — is **finalized as part of M4F.0, before M4F.2 is implemented**, not adapted afterward. This is a methodological commitment, not merely an implementation convenience: choosing or tuning the corpus with knowledge of M4F.2's actual behavior would bias the comparison toward whatever the new mechanism happens to handle well.
+
+**Composition — controlled fixtures *and* real tickets, not fixtures alone:**
+
+- **Controlled fixtures** (deterministic, reproducible, author-constructed — e.g. the withheld-file pattern M4C's own gate test already established) isolate the *mechanism-level* claim: did re-orientation correctly identify and retrieve the right evidence. These alone cannot establish *engineering value* — only that the circuit works as designed.
+- **Real engineering tickets**, drawn from an already-enrolled project, supplement the fixtures to test *actual* value on defects nobody hand-crafted for this mechanism. Reuses the existing pilot-sequencing discipline (`docs/controller-high-level-design.md` § Pilot and rollout sequencing) unchanged: fixture-based proof of the mechanism comes first (as it already must, per that section), and any real-ticket benchmarking runs only against the already-confirmed pilot project under the same fixture-first gate every other milestone's real-repository work already passes through — no new pilot/authorization rule is introduced for this purpose.
 
 ## Metrics (M4F.3)
 
 Computed identically across all three arms, from data each arm already produces:
 
-- **Verified-completion rate** — fraction of fixture tickets reaching `REVIEW_READY` with a genuinely passing targeted test (reusing `target_criterion_verified`'s own non-overclaiming definition for arms B/C; for arm A, reusing the same full-suite-pass + targeted-test-identity check, computed by the harness rather than `ooda_decisions` since arm A does not populate that table).
-- **Context efficiency** — total tokens consumed per verified completion (reusing M4G's existing `usage_events` reconciliation, unchanged, for every arm).
-- **Unnecessary/repeated-action count** — reusing `context_retrieval_count` and (for arm C only) `repeated_unproductive` rows; arms A/B are scored by repeated identical `read_file`/`text_search` calls (already recorded by the existing capability registry's own call logging) as their equivalent signal.
-- **Wall-clock and repair-attempt count per verified completion** — reusing the existing `retry_count`/`execution_started_at` columns, unchanged.
+- **Verified-completion rate** — the shared `parse_junit_outcome` check, identical for every arm (above).
+- **Context efficiency** — tokens per verified completion, from M4G's existing `usage_events` reconciliation, unmodified.
+- **Unnecessary/repeated-action count** — `context_retrieval_count` and (arm C only) `repeated_unproductive` rows for B/C; the existing capability-call logging's own repeat-count for arm A's equivalent `read_file`/`text_search` calls.
+- **Wall-clock and repair-attempt count per verified completion** — `retry_count`/`execution_started_at`, unmodified.
 
-**M4F.3 establishes empirical baselines from this comparison; it does not assert a numeric success threshold** (per the architectural review's own instruction) and **does not claim to have solved M3.5/M3.7's evidence-ranking problem** — a (C)-vs-(A) improvement demonstrates MODOK's overall value; it says nothing about whether M3's *specific* ranking/prioritization approach is itself optimal, which remains a separate, open question this benchmark's data can inform but does not resolve.
+**Honest reporting of negative and inconclusive results (independent-review finding, round 2):** the harness's report format includes every arm's result for every corpus item — a ticket where Arm A outperforms Arm C, or where Arm C shows no measurable improvement over Arm B, is reported exactly like a favorable result, never omitted or relegated. The report groups results by (B)-vs-(A), (C)-vs-(B), (C)-vs-(A) but draws no aggregate pass/fail verdict across the whole corpus — per-item results stand on their own, and the report states explicitly when a result is inconclusive (e.g., too few corpus items of a given defect class to support a claim) rather than rounding an ambiguous result into a directional one.
+
+**M4F.3 establishes empirical baselines from this comparison; it does not assert a numeric success threshold**, and **does not claim to have solved M3.5/M3.7's evidence-ranking problem** — a (C)-vs-(A) improvement demonstrates MODOK's overall value on this corpus; it says nothing about whether M3's specific ranking approach is itself optimal.
 
 ## Decisions & Alternatives
 
-1. **Three arms, not one.** A single (C)-vs-(B) comparison was the original, narrower proposal. Rejected as insufficient once the operator's review distinguished "does MODOK provide value" from "does the new mechanism work" — those are different claims requiring different control groups.
-2. **Arm A reuses existing read-only capabilities directly, with no curated work packet**, rather than building a separate "naive agent" framework. This is the chosen way to keep the comparator real (an actual alternative a user could otherwise reach for) without violating the narrow-scope mandate.
-3. **The harness is benchmarking-only code**, structurally outside the production controller's run lifecycle (the same relationship `modok-controller benchmark` already has to the rest of the controller) — never a runtime mode switch inside `orchestrator.py`/`execution.py`.
+1. **Three arms, not one, and Arm A reuses existing capabilities/execution loop rather than a bespoke "naive agent" framework** — the minimum comparator that is both real (an actual alternative available today) and cheap to build (no new infrastructure).
+2. **Arm A's writable scope is the full worktree, not a pre-filtered subset** — round-2 correction; a narrower scope would have silently handicapped the comparator relative to what a real alternative actually offers.
+3. **Corpus composition is fixtures *and* real tickets, sequenced before M4F.2's implementation** — round-2 addition; fixtures alone would only demonstrate the mechanism works, never that it is worth having.
+4. **The harness reports every result, favorable or not, with no aggregate verdict** — round-2 addition, directly closing the risk of the benchmark being (or appearing to be) selectively favorable.
 
 ## Open Questions & Future Decisions
 
+### Resolved (round 2)
+
+- Arm A's credibility (same objective/criteria/verification knowledge, full writable scope, no separate framework).
+- Equivalent scoring (shared `parse_junit_outcome` check across all three arms).
+- Pinned conditions, asserted before dispatch, not merely intended.
+- Corpus sequencing (finalized at M4F.0, before M4F.2) and composition (fixtures + real tickets).
+- Honest negative/inconclusive reporting as an explicit report-format requirement.
+
 ### Deferred
 
-- The exact fixture-ticket set and count for M4F.0/M4F.3 (how many tickets, which defect classes) is an implementation-time decision for whoever builds this harness, not fixed by this LLD — the three-arm *design contract* (comparable tasks/model/budget/verification, per-arm metrics) is what this LLD commits to; the specific benchmark corpus is scoped when M4F.0's code is written.
-- Whether a fourth arm (MODOK's context compiler with Arm-A-style unranked/naive file listing instead of LID-anchor resolution, re-orientation on) would further decompose "context curation value" from "re-orientation value" more cleanly than (B)-vs-(A) does today — noted as a possible refinement, not committed to, since three arms already answer the operator's stated question without it.
+- The exact fixture-ticket count and which enrolled project's real tickets are used is an implementation-time decision, not fixed by this LLD.
+- Whether a fourth arm (naive file listing + re-orientation) would further decompose "context curation value" from "re-orientation value" — noted, not committed to.
 
 ## References
 
-- `docs/adr/0017-evidence-driven-ooda-execution.md`
-- `docs/specs/ctrl-ooda-benchmark.md` (EARS specs for this LLD)
-- `docs/llds/ctrl-ooda-decision.md` (the mechanism Arm C exercises)
-- `docs/llds/ctrl-benchmark.md` (M4.6's existing benchmark-harness precedent, reused in spirit)
+- `docs/adr/0017-evidence-driven-ooda-execution.md` (both addenda)
+- `docs/specs/ctrl-ooda-benchmark.md`
+- `docs/llds/ctrl-ooda-decision.md` (the mechanism Arm C exercises; `parse_junit_outcome` reused for scoring all three arms)
+- `docs/controller-high-level-design.md` § Pilot and rollout sequencing (reused unchanged for the real-ticket component)
+- `docs/llds/ctrl-benchmark.md` (M4.6's existing benchmark-harness precedent)

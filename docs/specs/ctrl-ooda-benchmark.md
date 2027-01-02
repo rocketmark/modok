@@ -1,6 +1,6 @@
 # Controller: OODA Comparative Effectiveness Benchmark Specs
 
-Specs for the M4F.0/M4F.3 three-arm benchmark harness. See `docs/specs/ctrl-benchmark.md` for the pre-existing M4.6 harness conventions (hostname/platform self-reporting, real-vs-mocked discipline) this harness follows.
+Specs for the M4F.0/M4F.3 three-arm benchmark harness. See `docs/specs/ctrl-benchmark.md` for the pre-existing M4.6 harness conventions this harness follows.
 
 LLD: `docs/llds/ctrl-ooda-benchmark.md`
 
@@ -13,22 +13,31 @@ LLD: `docs/llds/ctrl-ooda-benchmark.md`
 
 ---
 
-## Three-arm construction (CTRL-PROP-028, operator refinement "comparative effectiveness")
+## Three-arm construction and credibility (revised per independent review, round 2)
 
-- [ ] **CTRL-BENCH-001** [U]: Given one fixture ticket, the harness shall construct three run configurations (Arm A/B/C per the LLD table) that resolve to the *same* `ResourceProfile` values (repair attempts, wall-clock, token budget) and the *same* verification command (`pytest`, full suite) — asserted by comparing each arm's resolved `ResourceProfile` object for equality before any arm is dispatched.
-- [ ] **CTRL-BENCH-002** [U]: Arm A's work packet shall contain no `ContextReference` derived from LID-anchor resolution (`compile_context`) — only the ticket's objective text and the names of the existing `read_file`/`text_search`/`git_diff` capabilities, confirmed by asserting `packet.references == ()` for Arm A specifically.
-- [ ] **CTRL-BENCH-003** [U]: Arm B and Arm C shall build their work packets via the existing, unmodified `compile_context`/`pack_work_packet` path; Arm C alone shall have `_handle_verification_failure_reorientation` invoked on a `VERIFYING` failure — Arm B's `VERIFYING` failure handling shall be byte-for-byte the pre-M4F code path (confirmed by a test asserting Arm B's behavior is unchanged when M4F.2's module is not imported in that arm's run).
+- [ ] **CTRL-BENCH-001** [U]: Given one corpus item, the harness shall construct three run configurations that resolve to the *same* `ResourceProfile`, the *same* pinned base revision, and the *same* model-invocation parameters (model identifier, temperature) — asserted by equality comparison across all three before any arm is dispatched; a mismatch shall abort the benchmark run for that item rather than proceed with an uncontrolled comparison.
+- [ ] **CTRL-BENCH-002** [U]: Arm A's work packet shall contain no `ContextReference` derived from `compile_context` — only the ticket's objective, acceptance-criteria text, and verification-command statement — confirmed by asserting `packet.references == ()` while `packet.objective`/`packet.acceptance_criteria`/`packet.verification_commands` are non-empty and equal to Arm B/C's corresponding fields.
+- [ ] **CTRL-BENCH-009** [U]: Arm A's `allowed_paths` shall equal the full worktree root scope (the same boundary `create_worktree`/`worktree_handle_for` already establish for any run), never a subset pre-filtered by LID-anchor resolution — confirmed by asserting Arm A's `allowed_paths` is not derived from `_allowed_paths_from(compile_context(...))`.
+- [ ] **CTRL-BENCH-003** [U]: Arm B and Arm C shall build their work packets via the existing, unmodified `compile_context`/`pack_work_packet` path; only Arm C shall have `_handle_verification_failure_reorientation` invoked on a `VERIFYING` failure.
+- [ ] **CTRL-BENCH-010** [U]: All three arms shall reuse `orchestrator._advance_run`/`run_executing_step`/`run_verifying_step` unmodified — confirmed by a structural check that no arm-specific branch exists inside those three functions; the only per-arm difference is the packet-construction function supplied to `run_executing_step`.
 
-## Metrics computation (CTRL-PROP-028)
+## Equivalent metrics computation (independent-review finding, round 2)
 
-- [ ] **CTRL-BENCH-004** [U]: Given a completed arm's run data, the harness shall compute verified-completion (full-suite pass **and** the specific targeted test's node ID confirmed passing — never a blanket suite-pass alone) identically across all three arms, using the same node-ID-identity check `CTRL-DECIDE-013`/`CTRL-DECIDE-016` already define for arms B/C, and an equivalent direct check (no `ooda_decisions` table populated for Arm A) for arm A.
-- [ ] **CTRL-BENCH-005** [U]: Context efficiency (tokens per verified completion) shall be computed from each arm's own `usage_events` reconciliation (M4G, unmodified) — never from a self-reported or estimated token count.
-- [ ] **CTRL-BENCH-006** [U]: The harness shall report all three arms' metrics together in one comparison output — never Arm C's metrics in isolation — so a reader can see (B)-vs-(A) and (C)-vs-(B) and (C)-vs-(A) side by side, per the LLD's explicit three-comparison design.
+- [ ] **CTRL-BENCH-004** [U]: Verified-completion shall be computed identically across all three arms using `parse_junit_outcome`'s positive pass confirmation for the corpus item's specific targeted test — never a blanket suite-pass, and never a different or looser check for Arm A.
+- [ ] **CTRL-BENCH-005** [U]: Context efficiency (tokens per verified completion) shall be computed from each arm's own `usage_events` reconciliation — never a self-reported or estimated count, for any arm.
+- [ ] **CTRL-BENCH-006** [U]: The harness shall report all three arms' metrics together for every corpus item — never Arm C's metrics in isolation, and never an item omitted because its result was unfavorable to any arm.
 
-## Non-overclaiming (operator refinement "context intelligence remains outstanding")
+## Corpus sequencing and composition (independent-review finding, round 2)
 
-- [ ] **CTRL-BENCH-007** [U]: The harness's own generated report shall not include language asserting M3.5/M3.7's evidence-ranking problem is solved, or that a specific numeric threshold constitutes "success" — reviewed structurally (the report template contains no such claim) rather than left to prose discipline alone.
+- [ ] **CTRL-BENCH-011** [U]: The benchmark corpus (item identities, count, composition) shall be fixed and recorded (e.g. written to a corpus manifest file) as part of M4F.0's own deliverable, before any M4F.2 code is merged — verified by a test asserting the corpus manifest's content hash is unchanged between its M4F.0 creation and its use in M4F.3.
+- [ ] **CTRL-BENCH-012** [U]: The corpus shall include at least one controlled fixture (author-constructed, reproducible) and at least one real ticket drawn from an already-enrolled, fixture-gate-passed project — a corpus consisting of fixtures alone shall fail this check.
+
+## Honest reporting (independent-review finding, round 2)
+
+- [ ] **CTRL-BENCH-007** [U]: The harness's report shall not assert a numeric success threshold or claim M3.5/M3.7's evidence-ranking problem solved — reviewed structurally (the report template contains no such claim).
+- [ ] **CTRL-BENCH-013** [U]: A corpus item where Arm A's result is equal to or better than Arm C's (by the shared verified-completion/efficiency metrics) shall appear in the report identically to a favorable item — no filtering, reordering, or omission based on directional outcome.
+- [ ] **CTRL-BENCH-014** [U]: A corpus defect class with too few items to support a directional claim shall be reported as inconclusive for that class, not rounded into either direction.
 
 ## No production runtime coupling
 
-- [ ] **CTRL-BENCH-008** [U]: `orchestrator.py`/`execution.py` shall contain no benchmark-mode flag, conditional, or import introduced by this milestone — confirmed by a structural grep for any reference to the benchmark harness module from either file, mirroring the existing `CTRL-PROP-016`-style closed-dispatch verification method.
+- [ ] **CTRL-BENCH-008** [U]: `orchestrator.py`/`execution.py` shall contain no benchmark-mode flag or import introduced by this milestone — confirmed by a structural grep for any reference to the benchmark harness module from either file.
