@@ -1,8 +1,6 @@
 # M.O.D.O.K.
 
-<p align="center">
-  <img src="docs/assets/MODOK-Project-Image.png" alt="MODOK" width="360">
-</p>
+<img align="right" width="320" src="docs/assets/MODOK-Project-Image.png" alt="MODOK"/>
 
 **Mechanized Oracle Designed Only for Knowledge**
 
@@ -11,6 +9,8 @@
 MODOK connects the knowledge needed to understand a software system with the tools and AI models needed to work on it. It remembers how a system is built, how it fails, and how previous problems were resolved. It uses that knowledge to investigate new issues, construct focused context for workers, and execute narrowly scoped engineering tasks under explicit human authorization.
 
 The goal is to make AI-assisted engineering less dependent on rebuilding context in every conversation, sending entire repositories to large models, or trusting an agent to decide for itself what it is allowed to do.
+
+<br clear="right"/>
 
 ## Why MODOK?
 
