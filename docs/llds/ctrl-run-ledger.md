@@ -51,11 +51,13 @@ RECEIVED -> AUTHORIZED | REJECTED
 AUTHORIZED -> EXECUTING | BLOCKED | CANCELLED
 EXECUTING -> VERIFYING | FAILED | RETRY_WAIT | BLOCKED
 RETRY_WAIT -> EXECUTING
-VERIFYING -> REVIEW_READY | FAILED
+VERIFYING -> REVIEW_READY | FAILED | RETRY_WAIT | BLOCKED
 REVIEW_READY -> COMPLETED
 ```
 
 `transition(run_id, to_state, reason=None)` validates the requested edge against this table before applying it and raises `InvalidTransitionError` otherwise — CTRL-PROP-004 is enforced mechanically here, not left to call-site discipline. Every transition is appended to `run_transitions`, never overwritten.
+
+**Correction (M4F, found during that milestone's own tests-first work, not introduced by it):** `VERIFYING -> RETRY_WAIT | BLOCKED` were missing from both this table and the code's own `TRANSITIONS` dict, despite `orchestrator.py`'s VERIFYING branch having always called exactly these transitions on a failed verification (`transition(run_id, "RETRY_WAIT", ...)`, `block_run(...)`). No milestone's test suite drove a real verification failure through the actual orchestrator+`transition()` integration path before M4F's own contradiction-triggered re-orientation work needed to (`test_orchestrator.py` had no `"VERIFYING"` reference at all beforehand) — every real verification failure would have raised `InvalidTransitionError`. Fixed in both places; not a new milestone decision, a correction of a stale, never-exercised claim.
 
 ## Authorization Gate
 

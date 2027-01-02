@@ -47,13 +47,27 @@ from modok_controller.context_compiler import (
     resolve_retrieval_request,
 )
 from modok_controller.draft_pr import TaskResult
-from modok_controller.patch_proposal import PatchProposal, PatchProposalError, parse_patch_proposal
+from modok_controller.failure_analysis import (
+    MalformedJunitReportError,
+    failing_node_ids,
+    find_deepest_failure_location,
+    parse_junit_outcome,
+    verification_fingerprint,
+)
+from modok_controller.patch_proposal import (
+    PatchProposal,
+    PatchProposalError,
+    extract_diff_paths,
+    parse_patch_proposal,
+)
 from modok_controller.policy import ResourceProfile
 from modok_controller.resource_guard import GuardOutcome, check_retrieval_limits
 from modok_controller.run_ledger import (
     increment_context_retrieval_count,
     load_context_retrievals,
+    load_ooda_decisions,
     record_context_retrieval,
+    record_ooda_decision,
     reserve_pending_usage,
 )
 from modok_controller.work_packet import (
@@ -109,6 +123,12 @@ class StepResult:
     # repair attempts only (CTRL-ORCH-010). Every other retry cause keeps
     # the pre-M4C default unchanged.
     counts_as_repair_attempt: bool = True
+    # M4F: the raw pytest stdout and --junitxml report for a VERIFYING
+    # attempt, carried alongside the existing summarized `reason` string
+    # so contradiction-triggered re-orientation can parse them without
+    # re-running verification. Empty for every non-VERIFYING StepResult.
+    verification_stdout: str = ""
+    junit_report: str = ""
 
 
 def _allowed_paths_from(compiled: CompiledContext) -> tuple[str, ...]:
@@ -347,6 +367,14 @@ def run_executing_step(
 
 
 # @spec CTRL-EXEC-003
+#: M4F: a fixed, worktree-relative filename -- never collides across
+#: runs since every run already has its own worktree (CTRL-PROP-015),
+#: and is always deleted before each attempt and checked for existence
+#: immediately after, so a stale report from a prior attempt is never
+#: mistaken for this one's (freshness, independent-review finding 3).
+_JUNIT_REPORT_FILENAME = ".modok_junit_report.xml"
+
+
 def run_verifying_step(
     run: dict,
     *,
@@ -354,17 +382,348 @@ def run_verifying_step(
     worktree_handle_for_fn=worktree_handle_for,
 ) -> StepResult:
     """Runs the one verification command (pytest) against the worktree an
-    EXECUTING step already applied a patch into."""
+    EXECUTING step already applied a patch into.
+
+    M4F: also requests a `--junitxml` report, purely additively (same
+    tests, same scope, one more reporting flag) -- the EXISTING
+    `run_tests_fn` injection point keeps its single-argument signature
+    unchanged for every existing caller/test; the default (real) path
+    captures `junit_path` by closure to add `extra_args` rather than
+    changing that signature. The report is deleted before this attempt
+    runs and read back only if this attempt's own run produced it --
+    never an old one left over from a prior attempt (CTRL-DECIDE
+    freshness requirement)."""
     handle = worktree_handle_for_fn(run["run_id"], run["pinned_content_hash"])
-    run_tests = run_tests_fn or (lambda cwd: run_approved_command("pytest", cwd=cwd))
+    junit_path = handle.path / _JUNIT_REPORT_FILENAME
+    if junit_path.exists():
+        junit_path.unlink()
+
+    run_tests = run_tests_fn or (
+        lambda cwd: run_approved_command("pytest", cwd=cwd, extra_args=(f"--junitxml={junit_path}",))
+    )
     result = run_tests(handle.path)
+    junit_content = junit_path.read_text() if junit_path.exists() else ""
 
     if result.status == "ok" and result.exit_code == 0:
-        return StepResult(outcome="advance", reason="tests passed", commands_executed=("pytest",))
+        return StepResult(
+            outcome="advance",
+            reason="tests passed",
+            commands_executed=("pytest",),
+            verification_stdout=result.stdout_excerpt,
+            junit_report=junit_content,
+        )
     return StepResult(
         outcome="retry",
         reason=f"tests failed: {result.stderr_excerpt or result.stdout_excerpt or result.error_message}",
         commands_executed=("pytest",),
+        verification_stdout=result.stdout_excerpt,
+        junit_report=junit_content,
+    )
+
+
+# ---------------------------------------------------------------------------
+# M4F.2: contradiction-triggered re-orientation. See docs/adr/0017-
+# evidence-driven-ooda-execution.md, docs/llds/ctrl-ooda-decision.md.
+# ---------------------------------------------------------------------------
+
+
+def _pick_target_node_id(junit_report: str) -> str | None:
+    """Narrow, deterministic choice for "the target" this attempt's
+    decision addresses: no milestone before this one names a specific
+    acceptance-test target anywhere in the system (the work packet's own
+    acceptance_criteria is still the generic "All verification commands
+    below pass."), so the first (sorted) failing node ID from this
+    attempt's own junit report is used -- a reasonable, explainable,
+    zero-new-infrastructure choice for this deliberately narrow first
+    slice. None when the report is absent/malformed or nothing failed."""
+    if not junit_report:
+        return None
+    try:
+        ids = failing_node_ids(junit_report)
+    except MalformedJunitReportError:
+        return None
+    return ids[0] if ids else None
+
+
+def _repeated_unproductive_run_length(
+    decisions: list[dict], target_ref: str, fingerprint: str, *, has_new_evidence: bool
+) -> int:
+    """@spec CTRL-DECIDE-017, CTRL-DECIDE-037: the trailing run-length of
+    consecutive prior decisions (most-recent first) sharing target_ref,
+    with incorporated_retrieval_id NULL, and the IDENTICAL
+    verification_fingerprint -- INCLUDING the about-to-be-recorded
+    decision itself (represented here by has_new_evidence/target_ref/
+    fingerprint, not yet persisted). A changed fingerprint or a
+    genuinely new retrieval always breaks the run at that point, even
+    with zero retrieval activity otherwise -- recognizing deterministic
+    verification movement as real, never treating a changed fingerprint
+    as proof of improvement, only as a different observation from the
+    prior one (operator refinement)."""
+    if has_new_evidence:
+        return 0
+    run_length = 1
+    for decision in reversed(decisions):
+        if (
+            decision["target_ref"] == target_ref
+            and decision["incorporated_retrieval_id"] is None
+            and decision["verification_fingerprint"] == fingerprint
+        ):
+            run_length += 1
+        else:
+            break
+    return run_length
+
+
+#: Recognized pytest-configuration paths (CTRL-PROP-032 extension) --
+#: hardcoded, not yet configurable per project (docs/llds/ctrl-ooda-
+#: decision.md Open Questions).
+_PYTEST_CONFIG_BASENAMES = frozenset({"conftest.py", "pytest.ini", "setup.cfg", "pyproject.toml"})
+
+
+def _diff_touches(diff_text: str, *, test_path: str) -> bool:
+    """True when diff_text's own touched-paths (the same extraction
+    patch_proposal.py's extract_diff_paths already performs) include
+    test_path itself or any recognized pytest-config basename anywhere
+    in the worktree -- purely mechanical (which paths are touched, never
+    a semantic judgment of whether the edit was a legitimate fix or a
+    weakening)."""
+    touched = extract_diff_paths(diff_text)
+    if test_path in touched:
+        return True
+    return any(Path(p).name in _PYTEST_CONFIG_BASENAMES for p in touched)
+
+
+# @spec CTRL-DECIDE-007 through CTRL-DECIDE-012, CTRL-DECIDE-017, CTRL-DECIDE-037
+def handle_verification_failure_reorientation(
+    run: dict,
+    repo_path: Path,
+    verify_result: StepResult,
+    *,
+    compile_context_fn: Callable[..., CompiledContext] = compile_context,
+    load_context_retrievals_fn=load_context_retrievals,
+    resolve_retrieval_request_fn: Callable[..., RetrievalOutcome] = resolve_retrieval_request,
+    load_ooda_decisions_fn=load_ooda_decisions,
+    record_ooda_decision_fn=record_ooda_decision,
+    check_retrieval_limits_fn: Callable[..., GuardOutcome] = check_retrieval_limits,
+    profile: ResourceProfile = DEFAULT_PROFILE,
+    db_path: Path | None = None,
+) -> StepResult:
+    """Called once per VERIFYING failure, before the ordinary retry
+    decision. Re-derives the current compiled+accumulated context fresh
+    (never from an in-memory carryover from the EXECUTING attempt that
+    produced this failure -- the same crash-safety discipline M4C's own
+    _load_accumulated_references already established) to determine
+    whether the failure's deepest traceback frame names evidence absent
+    from it. Returns StepResult(outcome="blocked", ...) only when the
+    evidence is genuinely outside this run's authorized scope; every
+    other case returns StepResult(outcome="retry", ...) -- the caller's
+    existing retry_count/RETRY_WAIT handling is unchanged either way."""
+    target_node_id = _pick_target_node_id(verify_result.junit_report)
+    if target_node_id is None:
+        return StepResult(outcome="retry", reason=verify_result.reason)
+
+    guard_outcome = check_retrieval_limits_fn(run, profile, db_path=db_path)
+    if not guard_outcome.allowed:
+        record_ooda_decision_fn(
+            run["run_id"],
+            target_kind="acceptance_criterion",
+            target_ref=target_node_id,
+            classification="verification_failed_within_compiled_context",
+            basis=f"retrieval budget exhausted: {guard_outcome.reason}",
+            verification_fingerprint=verification_fingerprint(verify_result.junit_report, None),
+            path=db_path,
+        )
+        return StepResult(outcome="retry", reason=verify_result.reason)
+
+    compiled = compile_context_fn(run["project_slug"], run["ticket_id"], repo_path)
+    retrieved_refs = _load_accumulated_references(
+        run["run_id"], run["project_slug"], repo_path,
+        load_context_retrievals_fn=load_context_retrievals_fn,
+        resolve_retrieval_request_fn=resolve_retrieval_request_fn,
+        db_path=db_path,
+    )
+    packing_context = compiled if not retrieved_refs else _with_extra_references(compiled, retrieved_refs)
+
+    location = find_deepest_failure_location(verify_result.verification_stdout, target_node_id)
+    fingerprint = verification_fingerprint(verify_result.junit_report, location)
+    prior_decisions = load_ooda_decisions_fn(run["run_id"], path=db_path)
+
+    def _record(classification: str, basis: str, *, requested_reference=None, capability_used=None,
+                retrieval_outcome=None, retrieval_byte_size=0) -> dict:
+        run_length = _repeated_unproductive_run_length(
+            prior_decisions, target_node_id, fingerprint,
+            has_new_evidence=(retrieval_outcome == "resolved"),
+        )
+        effective_classification = (
+            "repeated_unproductive"
+            if run_length > profile.max_repeated_identical_retrievals
+            and classification in ("verification_failed_within_compiled_context", "evidence_outside_authorized_scope")
+            else classification
+        )
+        return record_ooda_decision_fn(
+            run["run_id"],
+            target_kind="acceptance_criterion",
+            target_ref=target_node_id,
+            classification=effective_classification,
+            basis=basis,
+            verification_fingerprint=fingerprint,
+            requested_reference=requested_reference,
+            capability_used=capability_used,
+            retrieval_outcome=retrieval_outcome,
+            retrieval_byte_size=retrieval_byte_size,
+            path=db_path,
+        )
+
+    if location is None:
+        _record(
+            "verification_failed_within_compiled_context",
+            "no confident failure location identified in this attempt's traceback/junit report",
+        )
+        return StepResult(outcome="retry", reason=verify_result.reason)
+
+    if location.outside_worktree:
+        # @spec CTRL-DECIDE-009 (revised): the deepest, and only,
+        # available frame is outside this run's authorized worktree --
+        # not incidental (a relative/in-repo frame would have been
+        # preferred by find_deepest_failure_location if one existed in
+        # this block at all). Fail closed: block, requiring explicit
+        # human clarification, rather than silently retrying forever
+        # against evidence this run cannot reach.
+        _record(
+            "evidence_outside_authorized_scope",
+            f"deepest (and only) failure frame {location.path}:{location.line} is outside the "
+            f"authorized worktree -- no in-repo frame was available in this traceback",
+            requested_reference=location.path, capability_used="read_file", retrieval_outcome="rejected",
+        )
+        return StepResult(
+            outcome="blocked",
+            reason=(
+                f"evidence_outside_authorized_scope: the only identifiable failure location "
+                f"({location.path}:{location.line}) for {target_node_id} lies outside this run's "
+                f"authorized worktree -- further progress requires additional authority or human "
+                f"clarification"
+            ),
+        )
+
+    already_present = any(r.path == location.path for r in packing_context.references)
+    if already_present:
+        _record(
+            "verification_failed_within_compiled_context",
+            f"deepest failure frame {location.path}:{location.line} is already in the compiled context",
+        )
+        return StepResult(outcome="retry", reason=verify_result.reason)
+
+    retrieval: RetrievalOutcome = resolve_retrieval_request_fn(location.path, run["project_slug"], repo_path)
+    byte_size = len((retrieval.reference.excerpt or "").encode("utf-8")) if retrieval.reference else 0
+
+    if retrieval.outcome == "resolved":
+        _record(
+            "evidence_beyond_compiled_context",
+            f"traceback deepest frame: {location.path}:{location.line}",
+            requested_reference=location.path, capability_used=retrieval.capability_used,
+            retrieval_outcome="resolved", retrieval_byte_size=byte_size,
+        )
+        return StepResult(
+            outcome="retry", reason=f"re-orientation retrieved new evidence: {location.path}",
+        )
+
+    if retrieval.outcome == "rejected":
+        # The candidate LOOKED relative/in-repo-shaped (location.outside_
+        # worktree was False) but resolve_retrieval_request's own, more
+        # authoritative path-containment check rejected it anyway (e.g. a
+        # crafted "../" escape). Same fail-closed treatment as the
+        # genuinely-outside-worktree case above.
+        _record(
+            "evidence_outside_authorized_scope",
+            f"{location.path} resolved outside this run's authorized worktree on containment check",
+            requested_reference=location.path, capability_used=retrieval.capability_used,
+            retrieval_outcome="rejected",
+        )
+        return StepResult(
+            outcome="blocked",
+            reason=(
+                f"evidence_outside_authorized_scope: {location.path} could not be retrieved within "
+                f"this run's authorized scope -- further progress requires additional authority or "
+                f"human clarification"
+            ),
+        )
+
+    _record(
+        "verification_failed_within_compiled_context",
+        f"{location.path} does not exist or could not be resolved",
+        requested_reference=location.path, capability_used=retrieval.capability_used,
+        retrieval_outcome="unresolved",
+    )
+    return StepResult(outcome="retry", reason=verify_result.reason)
+
+
+def current_worktree_diff(run: dict, *, worktree_handle_for_fn=worktree_handle_for) -> str:
+    """The full unified diff of uncommitted changes in this run's
+    worktree -- built fresh from git, the same "never carried in memory
+    from a prior orchestrator call" discipline build_task_result already
+    uses for changed_paths, needed here as record_target_criterion_
+    outcome's own patch_diff input so it can check whether the winning
+    patch touched the targeted test/pytest-config (CTRL-PROP-032)."""
+    handle = worktree_handle_for_fn(run["run_id"], run["pinned_content_hash"])
+    diff_proc = subprocess.run(
+        ["git", "-C", str(handle.path), "diff"], capture_output=True, text=True
+    )
+    return diff_proc.stdout
+
+
+# @spec CTRL-DECIDE-013 through CTRL-DECIDE-016
+def record_target_criterion_outcome(
+    run: dict,
+    verify_result: StepResult,
+    patch_diff: str,
+    *,
+    load_ooda_decisions_fn=load_ooda_decisions,
+    record_ooda_decision_fn=record_ooda_decision,
+    db_path: Path | None = None,
+) -> None:
+    """Called once a VERIFYING attempt advances (tests passed). If a
+    prior decision named a target for this run, positively confirms
+    (never infers from the suite-level pass alone) whether that SPECIFIC
+    node ID passed in THIS attempt's own junit report, and whether the
+    winning diff touched that test's own file or a recognized pytest-
+    config file (CTRL-PROP-032) -- withholding target_criterion_verified
+    whenever either check fails to positively confirm a clean pass. A
+    run that never triggered re-orientation (no decision ever named a
+    target) has nothing to verify against and records nothing here."""
+    decisions = load_ooda_decisions_fn(run["run_id"], path=db_path)
+    if not decisions:
+        return
+    target_node_id = decisions[-1]["target_ref"]
+
+    try:
+        outcome = parse_junit_outcome(verify_result.junit_report, target_node_id)
+    except MalformedJunitReportError:
+        outcome = "absent"
+
+    fingerprint = verification_fingerprint(verify_result.junit_report, None)
+    test_path = target_node_id.split("::", 1)[0]
+
+    if outcome != "passed":
+        record_ooda_decision_fn(
+            run["run_id"], target_kind="acceptance_criterion", target_ref=target_node_id,
+            classification="target_criterion_unresolved",
+            basis=f"positive junit confirmation for {target_node_id} is {outcome!r}, not passed",
+            verification_fingerprint=fingerprint, path=db_path,
+        )
+        return
+
+    modified = _diff_touches(patch_diff, test_path=test_path)
+    record_ooda_decision_fn(
+        run["run_id"], target_kind="acceptance_criterion", target_ref=target_node_id,
+        classification="target_criterion_verified" if not modified else "target_criterion_unresolved",
+        basis=(
+            f"{target_node_id} positively confirmed passed via junit"
+            if not modified
+            else f"{target_node_id} passed, but the winning diff touched the test/pytest-config itself"
+        ),
+        verification_fingerprint=fingerprint,
+        verification_basis_modified=modified,
+        path=db_path,
     )
 
 

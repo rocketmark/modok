@@ -38,7 +38,20 @@ TRANSITIONS: dict[str, set[str]] = {
     "AUTHORIZED": {"EXECUTING", "BLOCKED", "CANCELLED"},
     "EXECUTING": {"VERIFYING", "FAILED", "RETRY_WAIT", "BLOCKED"},
     "RETRY_WAIT": {"EXECUTING"},
-    "VERIFYING": {"REVIEW_READY", "FAILED"},
+    # M4F: found during this milestone's own tests-first implementation,
+    # not introduced by it -- a genuine, pre-existing latent bug. No
+    # prior milestone's test suite ever drove a real VERIFYING failure
+    # through the actual orchestrator+transition() integration path
+    # (test_orchestrator.py has no "VERIFYING" reference at all before
+    # this milestone); orchestrator.py's own VERIFYING branch has always
+    # called transition(run_id, "RETRY_WAIT", ...) and block_run(...)
+    # (-> BLOCKED) on a failed verification, neither of which this dict
+    # declared as a valid edge from VERIFYING -- every real verification
+    # failure would have raised InvalidTransitionError. docs/llds/
+    # ctrl-run-ledger.md's documented "VERIFYING -> REVIEW_READY | FAILED"
+    # was equally stale; corrected alongside this fix, not left
+    # contradicting the code it describes.
+    "VERIFYING": {"REVIEW_READY", "FAILED", "RETRY_WAIT", "BLOCKED"},
     "REVIEW_READY": {"COMPLETED"},
     # M4G (ADR-0016's correction to its own Decision 1; docs/llds/
     # ctrl-resource-guard.md): one new, narrowly-gated edge. The ONLY
@@ -190,6 +203,60 @@ def _connect(path: Path | None) -> sqlite3.Connection:
             cost_usd REAL NOT NULL DEFAULT 0.0,
             cost_confirmed INTEGER NOT NULL DEFAULT 1,
             recorded_at TEXT NOT NULL
+        )
+        """
+    )
+    # M4F (docs/llds/ctrl-ooda-decision.md): one row per decision, complete
+    # at write time -- never a two-phase decision-then-outcome record
+    # (CTRL-PROP-030). UNIQUE(run_id, run_retry_count, run_context_
+    # retrieval_count) is the idempotent-insert identity, the exact
+    # mechanism usage_events.bifrost_log_id UNIQUE already established --
+    # a crash-replay that re-derives the identical decision at the
+    # identical counter pair is a no-op via INSERT OR IGNORE, never a
+    # duplicate row.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ooda_decisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            run_retry_count INTEGER NOT NULL,
+            run_context_retrieval_count INTEGER NOT NULL,
+            -- Snapshot of COUNT(*) FROM run_transitions for this run_id,
+            -- taken in the SAME transaction as this row's own insert.
+            -- pending_reorientation_resume compares this against the
+            -- CURRENT count: if unchanged, no transition has happened
+            -- since this decision was recorded -- the run is still in
+            -- exactly the crash window between this decision's own
+            -- transaction committing and the RETRY_WAIT transition that
+            -- should have followed. If the count has grown, the run has
+            -- since resumed (and possibly failed again, coincidentally
+            -- at the same retry/context-retrieval counter values) --
+            -- this is a genuinely new attempt, not a pending resume.
+            -- Same "count snapshot, not a timestamp" pattern M4G's own
+            -- pending_reservation_usage_event_count already established.
+            transitions_count_at_recording INTEGER NOT NULL,
+            target_kind TEXT NOT NULL,
+            target_ref TEXT NOT NULL,
+            classification TEXT NOT NULL,
+            basis TEXT NOT NULL,
+            incorporated_retrieval_id INTEGER,
+            verification_basis_modified INTEGER NOT NULL DEFAULT 0,
+            verification_fingerprint TEXT NOT NULL,
+            recorded_at TEXT NOT NULL,
+            -- transitions_count_at_recording is part of the identity
+            -- itself, not just a side column: found while testing that
+            -- (run_retry_count, run_context_retrieval_count) ALONE is
+            -- not a sufficient identity whenever neither counter
+            -- advances between two genuinely different attempts (e.g.
+            -- two consecutive verification_failed_within_compiled_
+            -- context decisions with no retrieval each time) -- at
+            -- least the RETRY_WAIT/EXECUTING/VERIFYING transitions
+            -- always occur between any two real verification-failure-
+            -- handling invocations, so transitions_count reliably
+            -- differs between them even when the other two counters
+            -- coincide, while a genuine crash-replay (nothing committed
+            -- since the original) has an IDENTICAL transitions_count too.
+            UNIQUE (run_id, run_retry_count, run_context_retrieval_count, transitions_count_at_recording)
         )
         """
     )
@@ -1026,3 +1093,159 @@ def resume_from_budget_extension(run_id: str, *, path: Path | None = None) -> No
         run_id, "EXECUTING", reason="budget extension authorized", path=path,
         expected_from_state="BLOCKED",
     )
+
+
+# ---------------------------------------------------------------------------
+# M4F: OODA decision/outcome ledger. See docs/adr/0017-evidence-driven-
+# ooda-execution.md, docs/llds/ctrl-ooda-decision.md.
+# ---------------------------------------------------------------------------
+
+
+# @spec CTRL-DECIDE-010, CTRL-DECIDE-031, CTRL-DECIDE-032, CTRL-DECIDE-033
+def record_ooda_decision(
+    run_id: str,
+    *,
+    target_kind: str,
+    target_ref: str,
+    classification: str,
+    basis: str,
+    verification_fingerprint: str,
+    verification_basis_modified: bool = False,
+    requested_reference: str | None = None,
+    capability_used: str | None = None,
+    retrieval_outcome: str | None = None,
+    retrieval_byte_size: int = 0,
+    path: Path | None = None,
+) -> dict:
+    """Records exactly one decision, identity-keyed to (run_id,
+    run_retry_count, run_context_retrieval_count) read from the run's own
+    counters at this moment, before either advances further. When
+    requested_reference is given, the context_retrievals insert and the
+    context_retrieval_count increment -- matching M4C's existing
+    _handle_needs_more_context discipline of counting every retrieval
+    attempt, regardless of outcome, against the budget -- commit in the
+    SAME transaction as this ooda_decisions insert: all three land or
+    none do. `incorporated_retrieval_id` is set only when
+    retrieval_outcome == "resolved" (genuinely new, non-duplicate
+    evidence); every other retrieval_outcome still consumes the budget
+    and is still recorded in context_retrievals, but contributes no
+    incorporated_retrieval_id.
+
+    Returns the decision row as persisted -- identical to what a
+    crash-replay would see on re-derivation, whether this call actually
+    inserted a new row or INSERT OR IGNORE left an already-committed one
+    from a prior attempt untouched (CTRL-PROP-030)."""
+    conn = _connect(path)
+    try:
+        run_row = conn.execute(
+            "SELECT retry_count, context_retrieval_count FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if run_row is None:
+            raise ValueError(f"no such run: {run_id}")
+        retry_count, context_retrieval_count = run_row
+        transitions_count = conn.execute(
+            "SELECT COUNT(*) FROM run_transitions WHERE run_id = ?", (run_id,)
+        ).fetchone()[0]
+
+        incorporated_retrieval_id = None
+        if requested_reference is not None:
+            cursor = conn.execute(
+                "INSERT INTO context_retrievals "
+                "(run_id, requested_reference, capability_used, outcome, byte_size, retrieved_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, requested_reference, capability_used, retrieval_outcome, retrieval_byte_size, _now()),
+            )
+            conn.execute(
+                "UPDATE runs SET context_retrieval_count = context_retrieval_count + 1 WHERE run_id = ?",
+                (run_id,),
+            )
+            if retrieval_outcome == "resolved":
+                incorporated_retrieval_id = cursor.lastrowid
+
+        conn.execute(
+            "INSERT OR IGNORE INTO ooda_decisions "
+            "(run_id, run_retry_count, run_context_retrieval_count, transitions_count_at_recording, "
+            "target_kind, target_ref, classification, basis, incorporated_retrieval_id, "
+            "verification_basis_modified, verification_fingerprint, recorded_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                run_id, retry_count, context_retrieval_count, transitions_count, target_kind, target_ref,
+                classification, basis, incorporated_retrieval_id, 1 if verification_basis_modified else 0,
+                verification_fingerprint, _now(),
+            ),
+        )
+        conn.commit()
+
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM ooda_decisions WHERE run_id = ? AND run_retry_count = ? "
+            "AND run_context_retrieval_count = ? AND transitions_count_at_recording = ?",
+            (run_id, retry_count, context_retrieval_count, transitions_count),
+        ).fetchone()
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def load_ooda_decisions(run_id: str, *, path: Path | None = None) -> list[dict]:
+    """Every decision recorded for this run, oldest first -- an empty
+    list, never None, when none exist yet."""
+    conn = _connect(path)
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM ooda_decisions WHERE run_id = ? ORDER BY id ASC", (run_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def pending_reorientation_resume(run: dict, *, path: Path | None = None) -> dict | None:
+    """@spec CTRL-DECIDE-034 fix (independent review): a crash between
+    record_ooda_decision's own transaction committing and the caller's
+    subsequent RETRY_WAIT transition committing must not be mistaken for
+    a fresh VERIFYING failure on resumption -- re-running pytest against
+    an unchanged worktree would only rediscover the identical failure,
+    wastefully, and risks recording a second, redundant decision for the
+    same originating attempt.
+
+    Returns the most recent ooda_decisions row for this run if it
+    represents exactly this unresumed window: its classification is
+    evidence_beyond_compiled_context, its own run_context_retrieval_count
+    is exactly one less than the run's CURRENT context_retrieval_count
+    (the increment committed; nothing since has moved it further), the
+    run is still sitting in VERIFYING, AND no run_transitions row has
+    been added since this decision's own transitions_count_at_recording
+    snapshot -- this last check is what actually distinguishes "still in
+    the crash window" from "resumed via RETRY_WAIT -> EXECUTING and
+    failed again, coincidentally landing back on the same counter
+    values" (found while testing this function against exactly that
+    second scenario: counters alone are not sufficient, since a second,
+    genuinely new VERIFYING failure that happens not to trigger a new
+    retrieval leaves both counters unchanged from the resumed decision's
+    own values). None otherwise -- including once the run has already
+    resumed, or the most recent decision was a different kind."""
+    if run["state"] != "VERIFYING":
+        return None
+    conn = _connect(path)
+    try:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM ooda_decisions WHERE run_id = ? ORDER BY id DESC LIMIT 1", (run["run_id"],)
+        ).fetchone()
+        if row is None:
+            return None
+        decision = dict(row)
+        current_transitions_count = conn.execute(
+            "SELECT COUNT(*) FROM run_transitions WHERE run_id = ?", (run["run_id"],)
+        ).fetchone()[0]
+        if (
+            decision["classification"] == "evidence_beyond_compiled_context"
+            and decision["run_context_retrieval_count"] + 1 == run["context_retrieval_count"]
+            and decision["transitions_count_at_recording"] == current_transitions_count
+        ):
+            return decision
+        return None
+    finally:
+        conn.close()

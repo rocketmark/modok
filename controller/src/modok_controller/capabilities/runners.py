@@ -36,6 +36,7 @@ def run_approved_command(
     timeout_seconds: float = 300.0,
     cpu_seconds: float | None = 120.0,
     approved_commands: dict[str, tuple[str, ...]] | None = None,
+    extra_args: tuple[str, ...] = (),
 ) -> CapabilityResult:
     # @spec CTRL-SB-008
     commands = approved_commands if approved_commands is not None else APPROVED_COMMANDS
@@ -47,9 +48,18 @@ def run_approved_command(
             error_message=f"not an approved command: {policy_name!r}",
         )
 
+    # M4F: extra_args appends to the statically-approved base command --
+    # never sourced from issue text or model output, only ever
+    # controller-internal, deterministic values (e.g. a per-attempt
+    # --junitxml report path) the caller itself constructs. The base
+    # command policy_name selects remains exactly as static/code-
+    # declared as before; this never lets a caller substitute or
+    # override it, only append to it.
+    full_command = command + extra_args if extra_args else command
+
     # @spec CTRL-SB-009
     policy = SandboxPolicy(
-        command=command, cwd=cwd, timeout_seconds=timeout_seconds, cpu_seconds=cpu_seconds
+        command=full_command, cwd=cwd, timeout_seconds=timeout_seconds, cpu_seconds=cpu_seconds
     )
     result = run_sandboxed(policy)
     return CapabilityResult(

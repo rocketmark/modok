@@ -41,7 +41,7 @@ class PatchProposal:
     explanation: str
 
 
-def _extract_diff_paths(diff_text: str) -> set[str]:
+def extract_diff_paths(diff_text: str) -> set[str]:
     paths: set[str] = set()
     for line in diff_text.splitlines():
         match = _DIFF_HEADER_RE.match(line)
@@ -82,7 +82,7 @@ def parse_patch_proposal(raw_content: str, *, packet: WorkPacket) -> PatchPropos
     if status == "complete":
         if not diff.strip():
             raise PatchProposalError("completion_status=complete but diff is empty")
-        touched = _extract_diff_paths(diff)
+        touched = extract_diff_paths(diff)
         if not touched:
             raise PatchProposalError("completion_status=complete but diff touches no recognizable path")
         disallowed = touched - set(packet.allowed_paths)

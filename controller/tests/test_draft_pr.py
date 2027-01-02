@@ -126,3 +126,21 @@ def test_build_pr_body_includes_envelope_fields():
     assert "pytest" in body
     assert "coverage for negative numbers" in body
     assert build_pr_marker("run-1") in body
+
+
+# @spec M4F.3 (cumulative-learning ingestion, verified rather than built
+# new): build_pr_body must emit a literal GitHub closing-keyword
+# reference, not merely mention the issue number somewhere in the body
+# -- otherwise a merge would never trigger the diagnostic plane's
+# existing github.py ingestion to write CustomerIssue -[:RESOLVED_BY]->
+# Fix at all, and the whole "existing pathway already serves cumulative
+# learning" claim (docs/adr/0017) would be false. This plane cannot
+# import src/modok/ingestion/github.py's _CLOSING_RE directly (ADR-0001
+# forbids importing modok.* from the controller, even in a test) -- the
+# companion assertion that this exact phrase IS recognized by that
+# regex lives in tests/test_ingestion_github.py (root test suite),
+# cross-referenced there back to this test.
+def test_build_pr_body_emits_a_real_github_closing_keyword_reference():
+    result = _task_result(changed_paths=("widget.py",), unresolved_concerns=())
+    body = build_pr_body(result, "9001", build_pr_marker("run-1"))
+    assert "Resolves #9001." in body
