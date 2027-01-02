@@ -151,7 +151,9 @@ def test_m4g_real_accounting_exhaustion_extension_and_restart_safety(widget_repo
     run_a = get_run(run_id_a, path=db_path)
 
     try:
-        step_a_result = counting_executing_step(run_a, policy.local_repo_path, db_path=db_path)
+        step_a_result = counting_executing_step(
+            run_a, policy.local_repo_path, db_path=db_path, profile=generous_profile
+        )
     except Exception as exc:
         pytest.skip(f"real Bifrost/oMLX call unreachable: {exc}")
 
@@ -163,6 +165,60 @@ def test_m4g_real_accounting_exhaustion_extension_and_restart_safety(widget_repo
         # equivalent "backend unreachable" skip the try/except above
         # can't catch directly.
         pytest.skip(f"real Bifrost/oMLX call unreachable: {step_a_result.reason}")
+
+    # --- Accounting-visibility-lag fix, demonstrated with REAL timing:
+    # run_executing_step (just called, real dispatch) sets a pending
+    # reservation BEFORE invoking the worker -- confirm it is really
+    # there, then confirm a follow-up preflight check against a tight
+    # budget is refused using that reservation, checked IMMEDIATELY
+    # (before the patient reconciliation retry loop below gives Bifrost's
+    # write time to become visible) -- the adversarial case this fix
+    # exists for: the first call's real usage might still be completely
+    # invisible to reconciliation at this exact moment. ---
+    run_a_after_dispatch = get_run(run_id_a, path=db_path)
+    reserved = run_a_after_dispatch["pending_reservation_tokens"]
+    print(f"--- M4G live gate: pending reservation after real dispatch = {reserved} tokens ---")
+    assert reserved == generous_profile.active_context_token_budget + generous_profile.reserved_output_tokens
+
+    immediate_totals = reconcile_assignment_usage(run_id_a, run_ledger_db_path=db_path)
+    print(
+        f"--- M4G live gate: reconciled total IMMEDIATELY after dispatch = {immediate_totals.total_tokens} "
+        f"(0 here means the real write-visibility lag hasn't resolved yet) ---"
+    )
+
+    # Budget deliberately set to 2x the worst-case-next-call minus one --
+    # chosen so that neither "reconciled total (0, lag not resolved) +
+    # worst-case-next-call alone" NOR "the reservation alone" would trip
+    # this budget by itself; only COUNTING THE OUTSTANDING RESERVATION
+    # on top of the next call's own worst case does. This isolates the
+    # reservation's real, necessary contribution from the pre-existing
+    # worst-case-ceiling check (finding 1) instead of conflating the two.
+    worst_case = generous_profile.active_context_token_budget + generous_profile.reserved_output_tokens
+    tight_profile = ResourceProfile(
+        name="live-tight-budget", assignment_token_budget=(2 * worst_case) - 1, assignment_cloud_budget_usd=None,
+        active_context_token_budget=generous_profile.active_context_token_budget,
+        reserved_output_tokens=generous_profile.reserved_output_tokens,
+    )
+    immediate_guard_outcome = check_preflight_limits(
+        dict(run_a_after_dispatch, assignment_token_budget=tight_profile.assignment_token_budget),
+        tight_profile,
+        reconcile_assignment_usage_fn=functools.partial(reconcile_assignment_usage, run_ledger_db_path=db_path),
+        db_path=db_path,
+    )
+    assert immediate_guard_outcome.allowed is False, (
+        f"budget={tight_profile.assignment_token_budget} is exactly 2x worst-case({worst_case}) minus one -- "
+        f"reconciled total (still near 0, real lag not yet resolved) plus the next call's own worst case "
+        f"alone ({worst_case}) would NOT exceed this budget; only adding the real dispatch's still-"
+        f"outstanding reservation ({reserved}) on top does. If this passes, the reservation is not actually "
+        f"being counted -- a real enforcement gap, not a documented limitation."
+    )
+    assert "outstanding (unconfirmed)" in immediate_guard_outcome.reason
+    print(f"--- M4G live gate: immediate follow-up check correctly refused: {immediate_guard_outcome.reason} ---")
+    print(
+        f"--- M4G live gate: this specifically proves the OUTSTANDING RESERVATION was necessary -- "
+        f"budget ({tight_profile.assignment_token_budget}) exceeds one worst-case ({worst_case}) alone; "
+        f"only counting the reservation on top pushed the total over it ---"
+    )
 
     # --- Real assignment-level accounting against Bifrost (not a fake). ---
     # Found live, not assumed: Bifrost's log write is not always

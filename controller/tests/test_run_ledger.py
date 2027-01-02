@@ -11,9 +11,9 @@ from hypothesis import strategies as st
 
 from modok_controller.policy import ActorType, ProjectPolicy, ResourceProfile
 from modok_controller.run_ledger import (
+    TERMINAL_STATES,
     InvalidTransitionError,
     LiveIssueState,
-    TERMINAL_STATES,
     acquire_lease,
     authorize,
     check_before_execution,
@@ -723,3 +723,88 @@ def test_fresh_budget_extension_check_is_immune_to_same_second_timestamp_collisi
         assert False, "same-second stale extension must still be rejected"
     except InvalidTransitionError:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Concurrent-invocation safety (independent review finding 4 follow-up)
+# ---------------------------------------------------------------------------
+
+
+# @spec CTRL-RUN-039 -- two "concurrent" callers both pass the
+# precondition reads (both see state=BLOCKED); at most one of their
+# final transition() calls may actually succeed.
+def test_resume_from_budget_extension_is_race_safe_under_concurrent_invocation(tmp_path):
+    from modok_controller.run_ledger import block_run
+
+    path = tmp_path / "run_state.db"
+    key = _authorized_run(path)
+    check_before_execution(key, _live(), path=path)
+    block_run(key, "budget_exhausted: assignment token budget exhausted (100/100)", path=path)
+    record_budget_extension(key, "extend_tokens", 500, "alice", "extend it", path=path)
+
+    # Simulate two processes racing: both read the run (both see
+    # BLOCKED, both find the fresh extension) BEFORE either calls the
+    # final transition. Enacted here as two sequential calls to the same
+    # underlying transition() with a stale expected_from_state, which is
+    # exactly what a true race collapses to at the database level (the
+    # first writer's UPDATE commits; the second's WHERE clause no longer
+    # matches).
+    resume_from_budget_extension(key, path=path)  # "process A" wins
+    assert get_run(key, path=path)["state"] == "EXECUTING"
+
+    try:
+        # "process B", which had already read state=BLOCKED before A's
+        # transition committed, now attempts its own transition().
+        transition(key, "EXECUTING", reason="budget extension authorized", path=path, expected_from_state="BLOCKED")
+        assert False, "process B's stale-state transition must not silently succeed"
+    except InvalidTransitionError:
+        pass
+
+    # Exactly one run_transitions row for BLOCKED -> EXECUTING -- not two.
+    conn = sqlite3.connect(str(path))
+    count = conn.execute(
+        "SELECT COUNT(*) FROM run_transitions WHERE run_id = ? AND from_state = 'BLOCKED' AND to_state = 'EXECUTING'",
+        (key,),
+    ).fetchone()[0]
+    conn.close()
+    assert count == 1
+
+
+# @spec CTRL-RUN-039
+def test_transition_with_expected_from_state_raises_when_state_already_moved(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _make_run(path)
+    transition(key, "AUTHORIZED", path=path)  # real state is now AUTHORIZED
+
+    try:
+        transition(key, "EXECUTING", path=path, expected_from_state="RECEIVED")
+        assert False, "expected InvalidTransitionError: state already moved past RECEIVED"
+    except InvalidTransitionError:
+        pass
+
+    assert get_run(key, path=path)["state"] == "AUTHORIZED"  # untouched by the failed CAS
+
+
+# @spec CTRL-RUN-039
+def test_transition_with_expected_from_state_succeeds_when_state_matches(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _make_run(path)
+
+    transition(key, "AUTHORIZED", path=path, expected_from_state="RECEIVED")
+
+    assert get_run(key, path=path)["state"] == "AUTHORIZED"
+    conn = sqlite3.connect(str(path))
+    rows = conn.execute(
+        "SELECT from_state, to_state FROM run_transitions WHERE run_id = ?", (key,)
+    ).fetchall()
+    conn.close()
+    assert rows == [("RECEIVED", "AUTHORIZED")]
+
+
+# @spec CTRL-RUN-039 -- existing callers (no expected_from_state) are
+# completely unaffected by this addition.
+def test_transition_without_expected_from_state_behaves_exactly_as_before(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _make_run(path)
+    transition(key, "AUTHORIZED", path=path)
+    assert get_run(key, path=path)["state"] == "AUTHORIZED"

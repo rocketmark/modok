@@ -502,3 +502,169 @@ def test_preflight_blocks_any_positive_cost_against_zero_budget():
 
     assert outcome.allowed is False
     assert "cloud budget exhausted" in outcome.reason
+
+
+# ---------------------------------------------------------------------------
+# Accounting-visibility-lag fix: pending reservations (independent review
+# follow-up -- "does the hard ceiling hold across consecutive dispatches
+# when the first's accounting isn't visible yet?")
+# ---------------------------------------------------------------------------
+
+
+def _make_ledger_run(db_path, run_id):
+    from modok_controller.run_ledger import create_run_from_candidate
+
+    create_run_from_candidate(
+        admission_key=f"admission-{run_id}", project_slug="p", repo="r", ticket_id="t",
+        pinned_content_hash="h", issue_author="carol", path=db_path,
+    )
+    # create_run_from_candidate mints its own run_id -- overwrite it with
+    # the caller's chosen run_id directly so these tests can use readable
+    # fixture names instead of real UUIDs.
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path))
+    minted_id = conn.execute("SELECT run_id FROM runs WHERE admission_key = ?", (f"admission-{run_id}",)).fetchone()[0]
+    conn.execute("UPDATE runs SET run_id = ? WHERE run_id = ?", (run_id, minted_id))
+    conn.commit()
+    conn.close()
+    return run_id
+
+
+# @spec CTRL-BUDGET-023 -- the core gap: a second dispatch, checked while
+# the first's usage is still unreconciled, must NOT be authorized against
+# an artificially-low total.
+def test_preflight_blocks_second_dispatch_while_first_reservation_is_still_outstanding(tmp_path):
+    from modok_controller.run_ledger import (
+        count_usage_events,
+        get_run,
+        load_usage_totals,
+        reserve_pending_usage,
+    )
+
+    db_path = tmp_path / "run_state.db"
+    run_id = _make_ledger_run(db_path, "run-lag-1")
+
+    # Simulate: a real call was just dispatched (reservation made), but
+    # reconciliation still finds nothing for it (the real write-
+    # visibility lag this project measured live).
+    reserve_pending_usage(run_id, 10_000, path=db_path)
+
+    # Real row, not the bare _run() fixture dict -- must actually carry
+    # the reservation fields reserve_pending_usage just persisted.
+    run = dict(get_run(run_id, path=db_path), assignment_token_budget=10_000)
+    outcome = check_preflight_limits(
+        run, _profile(active_context_token_budget=100, reserved_output_tokens=50),
+        reconcile_assignment_usage_fn=lambda rid, **_kw: load_usage_totals(rid, path=db_path),
+        count_usage_events_fn=count_usage_events,
+        clear_pending_reservation_fn=lambda rid, **_kw: None,
+        db_path=db_path,
+    )
+
+    assert outcome.allowed is False
+    assert "outstanding (unconfirmed)" in outcome.reason
+    assert "10000" in outcome.reason  # the still-outstanding reservation, not 0
+
+
+# @spec CTRL-BUDGET-023
+def test_preflight_clears_reservation_once_a_new_usage_event_lands(tmp_path):
+    from modok_controller.run_ledger import (
+        count_usage_events,
+        load_usage_totals,
+        record_usage_event,
+        reserve_pending_usage,
+    )
+
+    db_path = tmp_path / "run_state.db"
+    run_id = _make_ledger_run(db_path, "run-lag-2")
+
+    reserve_pending_usage(run_id, 10_000, path=db_path)
+    # Reconciliation "catches up": a real usage_events row now exists.
+    record_usage_event(run_id, "bifrost-log-1", 500, 200, 0, 0.0, path=db_path)
+
+    from modok_controller.run_ledger import get_run
+
+    run = dict(get_run(run_id, path=db_path), assignment_token_budget=1_000_000)
+    outcome = check_preflight_limits(
+        run, _profile(),
+        reconcile_assignment_usage_fn=lambda rid, **_kw: load_usage_totals(rid, path=db_path),
+        count_usage_events_fn=count_usage_events,
+        db_path=db_path,
+    )
+
+    assert outcome.allowed is True
+    # The reservation was cleared as a side effect -- confirm directly.
+    assert get_run(run_id, path=db_path)["pending_reservation_tokens"] == 0
+
+
+# @spec CTRL-BUDGET-023, CTRL-RUN-038
+def test_preflight_clears_reservation_after_timeout_when_never_confirmed(tmp_path):
+    import datetime as real_datetime
+
+    from modok_controller.run_ledger import count_usage_events, get_run, load_usage_totals
+
+    db_path = tmp_path / "run_state.db"
+    run_id = _make_ledger_run(db_path, "run-lag-3")
+
+    # Manually place a reservation far enough in the past to exceed
+    # RESERVATION_TIMEOUT_SECONDS -- simulating a call that failed before
+    # ever reaching the backend, so it will never reconcile.
+    import sqlite3
+
+    from modok_controller.resource_guard import RESERVATION_TIMEOUT_SECONDS
+
+    long_ago = (
+        real_datetime.datetime.now(real_datetime.timezone.utc)
+        - real_datetime.timedelta(seconds=RESERVATION_TIMEOUT_SECONDS + 30)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "UPDATE runs SET pending_reservation_tokens = 10000, pending_reservation_set_at = ?, "
+        "pending_reservation_usage_event_count = 0 WHERE run_id = ?",
+        (long_ago, run_id),
+    )
+    conn.commit()
+    conn.close()
+
+    run = dict(get_run(run_id, path=db_path), assignment_token_budget=1_000_000)
+    outcome = check_preflight_limits(
+        run, _profile(),
+        reconcile_assignment_usage_fn=lambda rid, **_kw: load_usage_totals(rid, path=db_path),
+        count_usage_events_fn=count_usage_events,
+        db_path=db_path,
+    )
+
+    assert outcome.allowed is True
+    assert get_run(run_id, path=db_path)["pending_reservation_tokens"] == 0
+
+
+# @spec CTRL-RUN-037 -- accumulation, not overwrite, when a second
+# reservation is made while the first is still outstanding.
+def test_reserve_pending_usage_accumulates_rather_than_overwrites(tmp_path):
+    from modok_controller.run_ledger import get_run, reserve_pending_usage
+
+    db_path = tmp_path / "run_state.db"
+    run_id = _make_ledger_run(db_path, "run-lag-4")
+
+    reserve_pending_usage(run_id, 1_000, path=db_path)
+    first_snapshot = get_run(run_id, path=db_path)["pending_reservation_usage_event_count"]
+    reserve_pending_usage(run_id, 2_000, path=db_path)
+
+    run = get_run(run_id, path=db_path)
+    assert run["pending_reservation_tokens"] == 3_000  # accumulated, not overwritten
+    assert run["pending_reservation_usage_event_count"] == first_snapshot  # original snapshot kept
+
+
+# Restart recovery: a fresh load (no in-memory state) sees the same
+# persisted reservation -- trivially true for a DB column, demonstrated
+# explicitly per the review's own request.
+def test_pending_reservation_persists_across_a_simulated_restart(tmp_path):
+    from modok_controller.run_ledger import get_run, reserve_pending_usage
+
+    db_path = tmp_path / "run_state.db"
+    run_id = _make_ledger_run(db_path, "run-lag-5")
+    reserve_pending_usage(run_id, 4_242, path=db_path)
+
+    # "Restart": nothing in this process carries over except the path.
+    reloaded = get_run(run_id, path=db_path)
+    assert reloaded["pending_reservation_tokens"] == 4_242

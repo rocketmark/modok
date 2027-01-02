@@ -27,6 +27,8 @@ from pathlib import Path
 
 from modok_controller.run_ledger import (
     UsageTotals,
+    clear_pending_reservation,
+    count_usage_events,
     load_usage_totals,
     record_usage_event,
 )
@@ -37,6 +39,12 @@ from modok_controller.run_ledger import load_context_retrievals as _default_load
 #: verify_no_content_logging.sh for the established direct-SQLite-read
 #: precedent this module follows.
 BIFROST_LOGS_DB_PATH = Path("~/.modok/bifrost/logs.db").expanduser()
+
+#: A pending reservation (CTRL-RUN-037) older than this is assumed never
+#: going to reconcile -- generous relative to the ~5-6s write-visibility
+#: lag actually measured live against this deployment's real Bifrost
+#: instance (docs/llds/ctrl-resource-guard.md), not a guess.
+RESERVATION_TIMEOUT_SECONDS = 120
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -67,12 +75,42 @@ def _elapsed_seconds_since(timestamp: str) -> float:
     return (datetime.now(timezone.utc) - started).total_seconds()
 
 
+def _resolve_pending_reservation(
+    run: dict, *, count_usage_events_fn, clear_pending_reservation_fn, db_path: Path | None
+) -> int:
+    """@spec CTRL-BUDGET-023 (independent review follow-up: accounting-
+    visibility-lag fix). Returns the still-outstanding reservation
+    (CTRL-RUN-037) to add on top of reconciled usage -- 0 if none is
+    set, if a new usage_events row has landed since it was made (the
+    real figure has arrived; clears it), or if it has been outstanding
+    longer than RESERVATION_TIMEOUT_SECONDS (assumed never going to
+    reconcile; clears it). Otherwise returns the reservation unchanged,
+    still outstanding."""
+    reserved = run.get("pending_reservation_tokens") or 0
+    if reserved <= 0:
+        return 0
+
+    current_count = count_usage_events_fn(run["run_id"], path=db_path)
+    if current_count > (run.get("pending_reservation_usage_event_count") or 0):
+        clear_pending_reservation_fn(run["run_id"], path=db_path)
+        return 0
+
+    set_at = run.get("pending_reservation_set_at")
+    if set_at and _elapsed_seconds_since(set_at) > RESERVATION_TIMEOUT_SECONDS:
+        clear_pending_reservation_fn(run["run_id"], path=db_path)
+        return 0
+
+    return reserved
+
+
 # @spec CTRL-BUDGET-001, CTRL-BUDGET-002, CTRL-BUDGET-003, CTRL-BUDGET-004, CTRL-BUDGET-005
 def check_preflight_limits(
     run: dict,
     profile,  # modok_controller.policy.ResourceProfile
     *,
     reconcile_assignment_usage_fn=None,
+    count_usage_events_fn=count_usage_events,
+    clear_pending_reservation_fn=clear_pending_reservation,
     db_path: Path | None = None,
 ) -> GuardOutcome:
     """Called once by _advance_run, before dispatching a worker call for a
@@ -152,14 +190,28 @@ def check_preflight_limits(
         # the request actually sent) before allowing dispatch makes this
         # a true pre-consumption ceiling for TOKENS specifically: no
         # dispatch is permitted whose worst case could exceed the budget.
+        #
+        # @spec CTRL-BUDGET-023 (independent review follow-up): that
+        # ceiling is only as good as `totals` itself -- and `totals`
+        # alone can under-count a run whose PRECEDING dispatch hasn't
+        # become visible in Bifrost's logs.db yet (a real, measured
+        # write-visibility lag). still_outstanding folds in that prior
+        # attempt's own worst-case reservation until reconciliation
+        # confirms it (or it times out, CTRL-RUN-038) -- without it, a
+        # second dispatch checked during that lag window would be
+        # authorized against an artificially-low total.
+        still_outstanding = _resolve_pending_reservation(
+            run, count_usage_events_fn=count_usage_events_fn,
+            clear_pending_reservation_fn=clear_pending_reservation_fn, db_path=db_path,
+        )
         worst_case_next_call = profile.active_context_token_budget + profile.reserved_output_tokens
-        if totals.total_tokens + worst_case_next_call >= assignment_token_budget:
+        if totals.total_tokens + still_outstanding + worst_case_next_call >= assignment_token_budget:
             return GuardOutcome(
                 allowed=False,
                 reason=(
                     f"budget_exhausted: assignment token budget would be exceeded by the next call "
-                    f"({totals.total_tokens} used + {worst_case_next_call} worst-case "
-                    f"> {assignment_token_budget} budget)"
+                    f"({totals.total_tokens} used + {still_outstanding} outstanding (unconfirmed) "
+                    f"+ {worst_case_next_call} worst-case > {assignment_token_budget} budget)"
                 ),
             )
 

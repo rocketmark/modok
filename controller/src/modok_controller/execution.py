@@ -54,6 +54,7 @@ from modok_controller.run_ledger import (
     increment_context_retrieval_count,
     load_context_retrievals,
     record_context_retrieval,
+    reserve_pending_usage,
 )
 from modok_controller.work_packet import (
     WorkPacket,
@@ -228,6 +229,7 @@ def run_executing_step(
     record_context_retrieval_fn=record_context_retrieval,
     increment_context_retrieval_count_fn=increment_context_retrieval_count,
     load_context_retrievals_fn=load_context_retrievals,
+    reserve_pending_usage_fn=reserve_pending_usage,
     db_path: Path | None = None,
     profile: ResourceProfile = DEFAULT_PROFILE,
 ) -> StepResult:
@@ -283,6 +285,20 @@ def run_executing_step(
         reset_worktree_fn(handle)
     else:
         handle = create_worktree_fn(repo_path, packet.pinned_commit, run_id, path=db_path)
+
+    # @spec CTRL-EXEC-018 (independent review follow-up: accounting-
+    # visibility-lag fix). Reserved BEFORE dispatch, only when this run
+    # actually has an assignment token budget pinned -- a run using
+    # DEFAULT_PROFILE (no assignment budget at all) has nothing for
+    # resource_guard to ever read or clear this reservation against, so
+    # skip writing it rather than leaving unused state to accumulate.
+    # See docs/llds/ctrl-resource-guard.md; the reservation itself is
+    # cleared by resource_guard.check_preflight_limits once reconciled
+    # usage confirms it (or it times out), never by this function.
+    if run.get("assignment_token_budget") is not None:
+        reserve_pending_usage_fn(
+            run_id, profile.active_context_token_budget + profile.reserved_output_tokens, path=db_path
+        )
 
     try:
         # M4D: retry_count is already on the run row (ADR-0012 correlation);
