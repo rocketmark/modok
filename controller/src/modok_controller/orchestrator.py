@@ -6,11 +6,28 @@ those no-ops with real work (modok_controller.execution) -- compile
 context, invoke the worker, validate, apply, test, with bounded repairs
 resumed through the existing RETRY_WAIT state rather than a new mechanism.
 
-@spec CTRL-ORCH-001 through CTRL-ORCH-011, CTRL-EXEC-009, CTRL-EXEC-010
+M4G (docs/llds/ctrl-resource-guard.md): the bare `retry_count >=
+MAX_REPAIR_ATTEMPTS` checks this module previously made inline are now
+one call each to resource_guard.check_preflight_limits, against a
+`resource_profile` the caller passes in (resolved via
+PolicyConfig.resolve_profile, typically -- _advance_run/run_cycle
+themselves don't load policy.toml) and defaulting to
+execution.DEFAULT_PROFILE, today's exact hardcoded values. _advance_run
+also now acquires/releases the run ledger's own (previously unwired)
+per-run_id lease around every EXECUTING-phase worker-call dispatch --
+see CTRL-PROP-008's property-register entry for the precise scope of
+what this does and doesn't guarantee (protects against a second,
+concurrent controller process double-dispatching the SAME run; does not
+itself cap concurrency across DIFFERENT runs, which already holds
+trivially from this module's own sequential for-loop).
+
+@spec CTRL-ORCH-001 through CTRL-ORCH-015, CTRL-EXEC-009, CTRL-EXEC-010
 """
 
 from __future__ import annotations
 
+import os
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -18,18 +35,24 @@ from typing import Callable
 from modok_controller.candidate_events import candidates_for_project, consume_once
 from modok_controller.draft_pr import GitHubPrApi, ProductionExecutionDisabledError, open_draft_pr
 from modok_controller.execution import (
-    MAX_REPAIR_ATTEMPTS,
+    DEFAULT_PROFILE,
     StepResult,
     build_task_result,
+)
+from modok_controller.execution import (
     run_executing_step as _default_run_executing_step,
+)
+from modok_controller.execution import (
     run_verifying_step as _default_run_verifying_step,
 )
 from modok_controller.github_api import HttpGitHubApi
 from modok_controller.modok_cli import call_modok_json
-from modok_controller.policy import ProjectPolicy
+from modok_controller.policy import ProjectPolicy, ResourceProfile
+from modok_controller.resource_guard import GuardOutcome, check_preflight_limits
 from modok_controller.run_ledger import (
-    LiveIssueState,
     TERMINAL_STATES,
+    LiveIssueState,
+    acquire_lease,
     authorize,
     block_run,
     check_before_execution,
@@ -37,9 +60,21 @@ from modok_controller.run_ledger import (
     fail_run,
     get_run,
     increment_retry_count,
+    release_lease,
     transition,
 )
 from modok_controller.worktree import cleanup_worktree, worktree_handle_for
+
+#: M4G (CTRL-RUN-016/017): how long this process's lease on a run may be
+#: held before another process could reclaim it -- generous relative to
+#: one EXECUTING attempt's own worker-call timeout (worker_adapter.py's
+#: default 180s + 10s buffer), never meant to expire during a live call.
+LEASE_TTL_SECONDS = 300
+
+#: M4G (CTRL-ORCH-012/013): this process's own identity for lease
+#: ownership -- stable for the process's lifetime, distinct across
+#: concurrently-running controller processes.
+_PROCESS_LEASE_OWNER = f"pid-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
 
 @dataclass(frozen=True)
@@ -75,6 +110,10 @@ def _advance_run(
     run_verifying_step_fn: Callable[..., StepResult] = _default_run_verifying_step,
     build_task_result_fn: Callable[..., object] = build_task_result,
     github_api_fn: Callable[[], GitHubPrApi] = HttpGitHubApi,
+    resource_profile: ResourceProfile = DEFAULT_PROFILE,
+    check_preflight_limits_fn: Callable[..., GuardOutcome] = check_preflight_limits,
+    acquire_lease_fn: Callable[..., bool] = acquire_lease,
+    release_lease_fn: Callable[..., None] = release_lease,
 ) -> None:
     """Drive a run forward from wherever it currently is -- never re-doing
     a step already committed, never skipping a run that stopped partway
@@ -101,7 +140,9 @@ def _advance_run(
             return
 
     if state == "AUTHORIZED":
-        outcome = check_before_execution(run_id, _fetch_live(live_state_fetch, run), path=path)
+        outcome = check_before_execution(
+            run_id, _fetch_live(live_state_fetch, run), profile=resource_profile, path=path
+        )
         if outcome.blocked:
             return
         state = get_run(run_id, path=path)["state"]  # now EXECUTING
@@ -118,7 +159,9 @@ def _advance_run(
     # a deliberate extra safety rail on top of "production execution
     # disabled pending #45," not a gap.
     if state == "EXECUTING":
-        outcome = check_before_execution(run_id, _fetch_live(live_state_fetch, run), path=path)
+        outcome = check_before_execution(
+            run_id, _fetch_live(live_state_fetch, run), profile=resource_profile, path=path
+        )
         if outcome.blocked:
             return
 
@@ -126,12 +169,32 @@ def _advance_run(
             block_run(run_id, "no local_repo_path configured for this project", path=path)
             return
 
-        if run["retry_count"] >= MAX_REPAIR_ATTEMPTS:
-            fail_run(run_id, "exhausted repair attempts without a passing patch", path=path)
+        # @spec CTRL-ORCH-015 (M4G): replaces the bare retry_count >=
+        # MAX_REPAIR_ATTEMPTS check -- same semantics for the default
+        # profile, plus wall-clock and assignment-usage bounds.
+        run = get_run(run_id, path=path)  # resource_profile/budgets may have just been pinned above
+        guard_outcome = check_preflight_limits_fn(run, resource_profile, db_path=path)
+        if not guard_outcome.allowed:
+            if guard_outcome.terminal == "failed":
+                fail_run(run_id, guard_outcome.reason, path=path)
+            else:
+                block_run(run_id, guard_outcome.reason, path=path)
             _cleanup_run_worktree(run, policy, path=path)
             return
 
-        exec_result = run_executing_step_fn(run, policy.local_repo_path, db_path=path)
+        # @spec CTRL-ORCH-012, CTRL-ORCH-013, CTRL-ORCH-014 (M4G): one
+        # in-flight worker call at a time, structurally -- not merely
+        # claimed (CTRL-PROP-008). A lease miss is "nothing to do this
+        # cycle," not an error or a blocked outcome; the next run_cycle
+        # call tries again.
+        if not acquire_lease_fn(run_id, owner=_PROCESS_LEASE_OWNER, ttl_seconds=LEASE_TTL_SECONDS, path=path):
+            return
+        try:
+            exec_result = run_executing_step_fn(
+                run, policy.local_repo_path, db_path=path, profile=resource_profile
+            )
+        finally:
+            release_lease_fn(run_id, path=path)
 
         if exec_result.outcome == "blocked":
             block_run(run_id, exec_result.reason, path=path)
@@ -159,8 +222,16 @@ def _advance_run(
             state = "REVIEW_READY"
         else:
             run = get_run(run_id, path=path)  # retry_count may have moved since EXECUTING
-            if run["retry_count"] >= MAX_REPAIR_ATTEMPTS:
-                fail_run(run_id, verify_result.reason, path=path)
+            # @spec CTRL-ORCH-015 (M4G): same consolidated check as the
+            # EXECUTING-entry branch above -- a failed verification that
+            # would otherwise retry still respects wall-clock/assignment
+            # budgets, not only retry_count.
+            guard_outcome = check_preflight_limits_fn(run, resource_profile, db_path=path)
+            if not guard_outcome.allowed:
+                if guard_outcome.terminal == "failed":
+                    fail_run(run_id, guard_outcome.reason, path=path)
+                else:
+                    block_run(run_id, guard_outcome.reason, path=path)
                 _cleanup_run_worktree(run, policy, path=path)
                 return
             increment_retry_count(run_id, path=path)
@@ -219,6 +290,7 @@ def run_cycle(
     run_verifying_step_fn: Callable[..., StepResult] = _default_run_verifying_step,
     build_task_result_fn: Callable[..., object] = build_task_result,
     github_api_fn: Callable[[], GitHubPrApi] = HttpGitHubApi,
+    resource_profile: ResourceProfile = DEFAULT_PROFILE,
 ) -> CycleResult:
     # @spec CTRL-ORCH-001
     consume_result = consume_once(project_slug, policy, path=path, modok_call=modok_call)
@@ -254,6 +326,7 @@ def run_cycle(
                 run_verifying_step_fn=run_verifying_step_fn,
                 build_task_result_fn=build_task_result_fn,
                 github_api_fn=github_api_fn,
+                resource_profile=resource_profile,
             )
         except LiveFetchError:
             # @spec CTRL-ORCH-008 -- isolate a live-fetch failure to this one

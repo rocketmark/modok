@@ -344,27 +344,11 @@ def test_run_executing_step_allowed_paths_excludes_retrieved_references():
     assert seen_packets[0].allowed_paths == ("widget.py",)
 
 
-# @spec CTRL-EXEC-012
-def test_run_executing_step_blocks_when_wallclock_budget_exceeded():
-    import datetime as real_datetime
-
-    from modok_controller.execution import MAX_EXECUTION_WALLCLOCK_SECONDS
-
-    long_ago = (
-        real_datetime.datetime.now(real_datetime.timezone.utc)
-        - real_datetime.timedelta(seconds=MAX_EXECUTION_WALLCLOCK_SECONDS + 60)
-    ).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    result = run_executing_step(
-        _run(execution_started_at=long_ago),
-        Path("/repo"),
-        compile_context_fn=lambda *a, **k: (_ for _ in ()).throw(
-            AssertionError("should not be called -- wall-clock check comes first")
-        ),
-    )
-
-    assert result.outcome == "blocked"
-    assert "wall-clock" in result.reason
+# @spec CTRL-EXEC-012 -- relocated M4G: the wall-clock check is no longer
+# run_executing_step's own concern. See test_orchestrator.py's
+# test_advance_run_blocks_on_wallclock_via_preflight_check and
+# test_resource_guard.py's own check_preflight_limits tests
+# (CTRL-BUDGET-002) for where this behavior now lives and is tested.
 
 
 # @spec CTRL-EXEC-012

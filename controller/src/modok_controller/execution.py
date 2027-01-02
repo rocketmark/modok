@@ -17,6 +17,16 @@ retrieval.md) -- closing the gap this module's own M4.4 docstring and
 docs/llds/ctrl-execution.md's Open Questions previously named as
 deliberately deferred. See docs/llds/ctrl-context-retrieval.md.
 
+M4G (docs/llds/ctrl-resource-guard.md): the wall-clock check previously
+here, and the needs_more_context budget check previously inline in
+_handle_needs_more_context, are now resource_guard.check_preflight_limits
+(called by _advance_run, before this module is even invoked) and
+resource_guard.check_retrieval_limits (called below) respectively --
+profile-resolved bounds, not bare module constants. MAX_REPAIR_ATTEMPTS/
+MAX_CONTEXT_RETRIEVALS/MAX_EXECUTION_WALLCLOCK_SECONDS/TOKEN_BUDGET/
+RESERVED_OUTPUT_TOKENS/WORK_PACKET_MAX_BYTES remain as DEFAULT_PROFILE's
+own values -- unchanged behavior for any run using the default profile.
+
 @spec CTRL-EXEC-001 through CTRL-EXEC-017
 """
 
@@ -24,7 +34,6 @@ from __future__ import annotations
 
 import subprocess
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -39,14 +48,27 @@ from modok_controller.context_compiler import (
 )
 from modok_controller.draft_pr import TaskResult
 from modok_controller.patch_proposal import PatchProposal, PatchProposalError, parse_patch_proposal
+from modok_controller.policy import ResourceProfile
+from modok_controller.resource_guard import GuardOutcome, check_retrieval_limits
 from modok_controller.run_ledger import (
     increment_context_retrieval_count,
     load_context_retrievals,
     record_context_retrieval,
+    reserve_pending_usage,
 )
-from modok_controller.work_packet import WorkPacket, WorkPacketTooLargeError, pack_work_packet, save_work_packet
+from modok_controller.work_packet import (
+    WorkPacket,
+    WorkPacketTooLargeError,
+    pack_work_packet,
+    save_work_packet,
+)
 from modok_controller.worker_adapter import WorkerInvocation, invoke_worker
-from modok_controller.worktree import create_worktree, reset_worktree, worktree_exists, worktree_handle_for
+from modok_controller.worktree import (
+    create_worktree,
+    reset_worktree,
+    worktree_exists,
+    worktree_handle_for,
+)
 
 MAX_REPAIR_ATTEMPTS = 2
 MAX_CONTEXT_RETRIEVALS = 3
@@ -55,7 +77,24 @@ TOKEN_BUDGET = 60_000
 RESERVED_OUTPUT_TOKENS = 4_000
 WORK_PACKET_MAX_BYTES = 2_000_000
 
-_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+#: M4G: the pre-M4G constants' exact values -- any caller (tests
+#: included) that doesn't pass a profile explicitly gets identical
+#: behavior to before this milestone. assignment_token_budget/
+#: assignment_cloud_budget_usd are explicitly None (not a numeric
+#: default) -- a caller using this fallback never configured an
+#: assignment-level cap, so resource_guard skips that check entirely
+#: rather than retroactively imposing one nobody asked for.
+DEFAULT_PROFILE = ResourceProfile(
+    name="engineering",
+    max_repair_attempts=MAX_REPAIR_ATTEMPTS,
+    max_context_retrievals=MAX_CONTEXT_RETRIEVALS,
+    max_execution_wallclock_seconds=MAX_EXECUTION_WALLCLOCK_SECONDS,
+    active_context_token_budget=TOKEN_BUDGET,
+    reserved_output_tokens=RESERVED_OUTPUT_TOKENS,
+    work_packet_max_bytes=WORK_PACKET_MAX_BYTES,
+    assignment_token_budget=None,
+    assignment_cloud_budget_usd=None,
+)
 
 
 @dataclass(frozen=True)
@@ -78,11 +117,6 @@ def _allowed_paths_from(compiled: CompiledContext) -> tuple[str, ...]:
         r.path for r in compiled.references
         if r.kind in ("code", "test") and r.status == "resolved"
     }))
-
-
-def _elapsed_seconds_since(timestamp: str) -> float:
-    started = datetime.strptime(timestamp, _TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - started).total_seconds()
 
 
 def _load_accumulated_references(
@@ -122,17 +156,15 @@ def _handle_needs_more_context(
     record_context_retrieval_fn,
     increment_context_retrieval_count_fn,
     db_path: Path | None,
+    profile: ResourceProfile = DEFAULT_PROFILE,
+    check_retrieval_limits_fn: Callable[..., GuardOutcome] = check_retrieval_limits,
 ) -> StepResult:
     # @spec CTRL-EXEC-007 (exhausted), CTRL-EXEC-015 (honored)
-    context_retrieval_count = run.get("context_retrieval_count", 0)
-    if context_retrieval_count >= MAX_CONTEXT_RETRIEVALS:
+    guard_outcome = check_retrieval_limits_fn(run, profile, db_path=db_path)
+    if not guard_outcome.allowed:
         return StepResult(
             outcome="blocked",
-            reason=(
-                f"context-retrieval budget exhausted "
-                f"({context_retrieval_count}/{MAX_CONTEXT_RETRIEVALS}); "
-                f"last request: {proposal.requested_path}"
-            ),
+            reason=f"{guard_outcome.reason}; last request: {proposal.requested_path}",
         )
 
     requested = proposal.requested_path
@@ -159,7 +191,9 @@ def _handle_needs_more_context(
     )
 
 
-def _build_packet(run_id: str, compiled: CompiledContext, allowed_paths: tuple[str, ...]) -> WorkPacket:
+def _build_packet(
+    run_id: str, compiled: CompiledContext, allowed_paths: tuple[str, ...], profile: ResourceProfile
+) -> WorkPacket:
     return pack_work_packet(
         compiled,
         run_id=run_id,
@@ -173,8 +207,8 @@ def _build_packet(run_id: str, compiled: CompiledContext, allowed_paths: tuple[s
             '"requested_path", "explanation"} -- see worker_adapter\'s system prompt'
         ),
         verification_commands=("pytest",),
-        token_budget=TOKEN_BUDGET,
-        reserved_output_tokens=RESERVED_OUTPUT_TOKENS,
+        token_budget=profile.active_context_token_budget,
+        reserved_output_tokens=profile.reserved_output_tokens,
     )
 
 
@@ -195,22 +229,26 @@ def run_executing_step(
     record_context_retrieval_fn=record_context_retrieval,
     increment_context_retrieval_count_fn=increment_context_retrieval_count,
     load_context_retrievals_fn=load_context_retrievals,
+    reserve_pending_usage_fn=reserve_pending_usage,
     db_path: Path | None = None,
+    profile: ResourceProfile = DEFAULT_PROFILE,
 ) -> StepResult:
     """One EXECUTING attempt: compile -> pack -> invoke -> validate ->
     apply. Never raises for a model/validation/apply failure -- those are
     StepResult(outcome="retry"/"blocked"/"failed"), the well-characterized
     outcomes the gate requires. Only a genuine infrastructure error
     (context compilation itself failing, worktree creation failing)
-    propagates as an exception."""
+    propagates as an exception.
+
+    M4G: the repair-attempt/wall-clock/assignment-usage preflight check
+    (resource_guard.check_preflight_limits) is the caller's
+    (_advance_run's) responsibility, before this function is even
+    invoked -- not repeated here. `profile` is threaded through for the
+    two checks that remain this function's own concern: the work-packet
+    token budget (_build_packet) and the needs_more_context retrieval
+    budget (_handle_needs_more_context)."""
     run_id = run["run_id"]
     pinned_commit = run["pinned_content_hash"]
-
-    # @spec CTRL-EXEC-012: cheapest check first, before any capability or
-    # worker call.
-    execution_started_at = run.get("execution_started_at")
-    if execution_started_at and _elapsed_seconds_since(execution_started_at) > MAX_EXECUTION_WALLCLOCK_SECONDS:
-        return StepResult(outcome="blocked", reason="execution wall-clock budget exceeded")
 
     compiled = compile_context_fn(run["project_slug"], run["ticket_id"], repo_path)
     # @spec CTRL-EXEC-017: allowed_paths derives from compile_context's own
@@ -236,17 +274,31 @@ def run_executing_step(
     packing_context = compiled if not retrieved_refs else _with_extra_references(compiled, retrieved_refs)
 
     try:
-        packet = _build_packet(run_id, packing_context, allowed_paths)
+        packet = _build_packet(run_id, packing_context, allowed_paths, profile)
     except WorkPacketTooLargeError as exc:
         # @spec CTRL-EXEC-014
         return StepResult(outcome="blocked", reason=f"context size budget exceeded: {exc}")
-    save_work_packet_fn(packet, max_bytes=WORK_PACKET_MAX_BYTES, path=db_path)
+    save_work_packet_fn(packet, max_bytes=profile.work_packet_max_bytes, path=db_path)
 
     if worktree_exists_fn(run_id):
         handle = worktree_handle_for_fn(run_id, packet.pinned_commit)
         reset_worktree_fn(handle)
     else:
         handle = create_worktree_fn(repo_path, packet.pinned_commit, run_id, path=db_path)
+
+    # @spec CTRL-EXEC-018 (independent review follow-up: accounting-
+    # visibility-lag fix). Reserved BEFORE dispatch, only when this run
+    # actually has an assignment token budget pinned -- a run using
+    # DEFAULT_PROFILE (no assignment budget at all) has nothing for
+    # resource_guard to ever read or clear this reservation against, so
+    # skip writing it rather than leaving unused state to accumulate.
+    # See docs/llds/ctrl-resource-guard.md; the reservation itself is
+    # cleared by resource_guard.check_preflight_limits once reconciled
+    # usage confirms it (or it times out), never by this function.
+    if run.get("assignment_token_budget") is not None:
+        reserve_pending_usage_fn(
+            run_id, profile.active_context_token_budget + profile.reserved_output_tokens, path=db_path
+        )
 
     try:
         # M4D: retry_count is already on the run row (ADR-0012 correlation);
@@ -279,6 +331,7 @@ def run_executing_step(
             record_context_retrieval_fn=record_context_retrieval_fn,
             increment_context_retrieval_count_fn=increment_context_retrieval_count_fn,
             db_path=db_path,
+            profile=profile,
         )
 
     apply_result = apply_patch_fn(handle.path, proposal.diff, packet.allowed_paths)

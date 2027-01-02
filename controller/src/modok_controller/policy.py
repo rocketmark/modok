@@ -1,6 +1,14 @@
 """Project enrollment and authorization policy.
 
 @spec CTRL-POLICY-001, CTRL-POLICY-002, CTRL-POLICY-003
+
+M4G (docs/llds/ctrl-resource-guard.md) adds ResourceProfile and
+PolicyConfig.resource_profiles to this same file/loader rather than a
+second config file or a second unvalidated loader -- this module already
+owns policy.toml, and ADR-0016 specifically flagged "one loader, not two"
+as the part of its original config decision that actually mattered.
+
+@spec CTRL-POLICY-009, CTRL-POLICY-010, CTRL-POLICY-011
 """
 
 from __future__ import annotations
@@ -11,6 +19,58 @@ from enum import Enum
 from pathlib import Path
 
 POLICY_PATH = Path("~/.modok/controller/policy.toml").expanduser()
+
+
+@dataclass(frozen=True)
+class ResourceProfile:
+    """M4G: a named bundle of configurable resource bounds. Field defaults
+    are today's pre-M4G hardcoded constants (controller/src/modok_controller/
+    execution.py) -- a project whose policy.toml omits [resource_profiles]
+    entirely gets identical behavior to before this milestone."""
+
+    name: str
+    max_repair_attempts: int = 2
+    max_context_retrievals: int = 3
+    max_repeated_identical_retrievals: int = 2
+    max_execution_wallclock_seconds: int = 1800
+    active_context_token_budget: int = 32_000
+    reserved_output_tokens: int = 4_000
+    work_packet_max_bytes: int = 2_000_000
+    # None means "no assignment-level cap configured" -- resource_guard
+    # skips reconciliation/the usage check entirely rather than treating
+    # an unconfigured cap as something to enforce against unconfirmed
+    # (and here, simply absent) usage data. Every named profile below
+    # sets a real value; only execution.DEFAULT_PROFILE (the pre-M4G
+    # backward-compatibility fallback for a caller that never resolved a
+    # profile at all) leaves both None.
+    assignment_token_budget: int | None = 1_000_000
+    assignment_cloud_budget_usd: float | None = 0.0
+
+
+#: Three shipped defaults (M4G) -- not a closed enum. A project's
+#: resource_profile names a key into PolicyConfig.resource_profiles,
+#: which falls back to this dict for any name not overridden in
+#: policy.toml's own [resource_profiles.*] tables (CTRL-POLICY-009/010).
+DEFAULT_RESOURCE_PROFILES: dict[str, ResourceProfile] = {
+    "routine": ResourceProfile(
+        name="routine",
+        active_context_token_budget=8_000,
+        reserved_output_tokens=2_000,
+        assignment_token_budget=200_000,
+    ),
+    "engineering": ResourceProfile(name="engineering"),
+    "research": ResourceProfile(
+        name="research",
+        max_repair_attempts=4,
+        max_context_retrievals=8,
+        max_repeated_identical_retrievals=3,
+        max_execution_wallclock_seconds=7_200,
+        active_context_token_budget=64_000,
+        work_packet_max_bytes=4_000_000,
+        assignment_token_budget=5_000_000,
+        assignment_cloud_budget_usd=5.0,
+    ),
+}
 
 
 class ActorType(str, Enum):
@@ -46,11 +106,19 @@ class ProjectPolicy:
     # deliberate extra safety rail on top of "production execution stays
     # disabled pending #45," not a gap to be filled in eagerly.
     local_repo_path: Path | None = None
+    # M4G: names a key into PolicyConfig.resource_profiles (falling back to
+    # DEFAULT_RESOURCE_PROFILES). "engineering" -- today's exact hardcoded
+    # values -- is the default for a project that doesn't name one.
+    resource_profile: str = "engineering"
 
 
 @dataclass(frozen=True)
 class PolicyConfig:
     projects: dict[str, ProjectPolicy]  # keyed by project_slug
+    # M4G: keyed by profile name; only names actually present in
+    # policy.toml's own [resource_profiles.*] tables -- resolve_profile
+    # falls back to DEFAULT_RESOURCE_PROFILES for everything else.
+    resource_profiles: dict[str, ResourceProfile] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path | None = None) -> PolicyConfig:
@@ -76,14 +144,65 @@ class PolicyConfig:
                     if entry.get("local_repo_path")
                     else None
                 ),
+                resource_profile=entry.get("resource_profile", "engineering"),
             )
             projects[policy.project_slug] = policy
 
-        return cls(projects=projects)
+        # @spec CTRL-POLICY-009
+        resource_profiles: dict[str, ResourceProfile] = {}
+        for profile_name, fields in raw.get("resource_profiles", {}).items():
+            defaults = DEFAULT_RESOURCE_PROFILES.get(profile_name, ResourceProfile(name=profile_name))
+            resource_profiles[profile_name] = ResourceProfile(
+                name=profile_name,
+                max_repair_attempts=fields.get("max_repair_attempts", defaults.max_repair_attempts),
+                max_context_retrievals=fields.get(
+                    "max_context_retrievals", defaults.max_context_retrievals
+                ),
+                max_repeated_identical_retrievals=fields.get(
+                    "max_repeated_identical_retrievals", defaults.max_repeated_identical_retrievals
+                ),
+                max_execution_wallclock_seconds=fields.get(
+                    "max_execution_wallclock_seconds", defaults.max_execution_wallclock_seconds
+                ),
+                active_context_token_budget=fields.get(
+                    "active_context_token_budget", defaults.active_context_token_budget
+                ),
+                reserved_output_tokens=fields.get(
+                    "reserved_output_tokens", defaults.reserved_output_tokens
+                ),
+                work_packet_max_bytes=fields.get(
+                    "work_packet_max_bytes", defaults.work_packet_max_bytes
+                ),
+                assignment_token_budget=fields.get(
+                    "assignment_token_budget", defaults.assignment_token_budget
+                ),
+                assignment_cloud_budget_usd=fields.get(
+                    "assignment_cloud_budget_usd", defaults.assignment_cloud_budget_usd
+                ),
+            )
+
+        return cls(projects=projects, resource_profiles=resource_profiles)
 
     def project(self, project_slug: str) -> ProjectPolicy | None:
         # @spec CTRL-POLICY-002, CTRL-POLICY-008
         return self.projects.get(project_slug)
+
+    def resolve_profile(self, project_slug: str) -> ResourceProfile:
+        """@spec CTRL-POLICY-010, CTRL-POLICY-011 -- raises for an
+        unenrolled project (fail-closed, matching project()'s existing
+        None-for-unenrolled discipline rather than authorizing governance
+        for a project with no policy at all); falls back to
+        DEFAULT_RESOURCE_PROFILES for an enrolled project naming a profile
+        not present in this file's own [resource_profiles.*] tables."""
+        policy = self.project(project_slug)
+        if policy is None:
+            raise KeyError(f"project {project_slug!r} is not enrolled; cannot resolve a resource profile")
+        return self.resource_profiles.get(
+            policy.resource_profile,
+            DEFAULT_RESOURCE_PROFILES.get(
+                policy.resource_profile, ResourceProfile(name=policy.resource_profile)
+            ),
+        )
 
 
 def is_authorized_actor(actor_login: str, actor_type: ActorType, policy: ProjectPolicy) -> bool:
