@@ -398,21 +398,21 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Consequence if false:** A crafted test-failure message could be used to read, or worse write to, a path outside the run's authorized scope — turning an evidence-gathering mechanism into a privilege-escalation surface.
 - **Downstream dependencies:** CTRL-PROP-012.
 - **Priority:** High.
-- **Disposition:** Approved, evidence design required at M4F.2's LLD before implementation.
-- **Evidence design:** example-tested against a real `PathEscapeError`-raising traceback-derived reference (mirroring CTRL-PROP-012's own symlink-escape test), and against a traceback referencing a path genuinely outside the run's authorization (must block/request clarification, never silently retrieve).
+- **Disposition:** Approved. **Structurally re-verified directly against current code at the LLD phase (not assumed from the earlier architectural audit):** `execution.py:257` computes `allowed_paths` once, from the originally compiled context only, *before* `_load_accumulated_references`/`_with_extra_references` (`execution.py:264-274`) ever append a retrieved reference to `packing_context.references`; `allowed_paths` flows unchanged into `apply_patch_fn(handle.path, proposal.diff, packet.allowed_paths)` (`execution.py:337`), the write-authorization boundary. `docs/llds/ctrl-ooda-decision.md`'s mechanism adds to `packing_context.references` through this exact, unmodified path and touches `allowed_paths` nowhere — the separation this property requires already exists structurally and needs no new code to preserve. Evidence design required at M4F.2's implementation before declaring this property's test-based evidence complete.
+- **Evidence design:** example-tested against a real `PathEscapeError`-raising traceback-derived reference (mirroring CTRL-PROP-012's own symlink-escape test), against a traceback referencing a path genuinely outside the run's authorization (must block/request clarification, never silently retrieve), and against `allowed_paths` itself, asserted byte-identical before and after a successful re-orientation retrieval (`docs/specs/ctrl-ooda-decision.md` `CTRL-DECIDE-011`/`012`).
 
-### CTRL-PROP-030: Decision and outcome records survive a crash/restart under the same replay-safety discipline as existing run-ledger tables
+### CTRL-PROP-030: Decision/outcome records survive a crash/restart under the same replay-safety discipline as existing run-ledger tables
 
-- **Behavioral segment:** New decision/outcome table (M4F.1), migration code
-- **Claim:** The new table is added via the same idempotent, `PRAGMA table_info`-guarded `ALTER TABLE`/`CREATE TABLE` pattern with a one-time file-copy backup that `context_retrievals`/`usage_events` already use; a crash between writing a decision and recording its outcome neither loses the decision nor duplicates it nor silently advances the run past it on resumption.
-- **Quantifiers:** For every decision/outcome pair, across any crash point between the two writes.
+- **Behavioral segment:** `ooda_decisions` table (M4F.1), migration code
+- **Claim:** The new table is added via the same idempotent, `PRAGMA table_info`-guarded `ALTER TABLE`/`CREATE TABLE` pattern with a one-time file-copy backup that `context_retrievals`/`usage_events` already use. **Simplified at the LLD phase, found while investigating crash-safety rather than assumed:** each row is written once, complete (target and classification both known), never in a separate decision-then-outcome sequence — classification is always computed synchronously before any write. A crash before the write: nothing is recorded, and the next `_advance_run` cycle re-derives the identical classification from the same persisted `run`/`context_retrievals` state (idempotent by construction). There is accordingly no "decision recorded, outcome pending" window this property needs to guard, simplifying the original two-phase framing this property was first written against.
+- **Quantifiers:** For every `ooda_decisions` row, across any crash point before or after its single write.
 - **Property class:** Idempotency / replay-safety invariant.
-- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` (operator refinement 6); extends CTRL-PROP-001/020-022's pattern.
-- **Consequence if false:** A resumed run could re-dispatch an action whose decision was already recorded, or lose the record of why an action was taken — undermining the traceability this milestone exists to add.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` Addendum, `docs/llds/ctrl-ooda-decision.md`; extends CTRL-PROP-001/020-022's pattern.
+- **Consequence if false:** A resumed run could re-derive a different classification for the same already-passed verification result, or duplicate a row — undermining the traceability this milestone exists to add.
 - **Downstream dependencies:** none.
 - **Priority:** High.
-- **Disposition:** Approved, evidence design required at M4F.1's LLD before implementation.
-- **Evidence design:** example-tested against a simulated crash immediately after the decision write but before the outcome write, confirming resumption reads the pending decision rather than creating a duplicate or silently skipping it — mirroring M4C's own crash/restart test pattern.
+- **Disposition:** Approved, evidence design required at M4F.1's implementation before implementation.
+- **Evidence design:** example-tested against a simulated crash immediately after an `ooda_decisions` row commits (no duplicate on resumption, `docs/specs/ctrl-ooda-decision.md` `CTRL-DECIDE-022`) and against a simulated crash *before* any write during the parse step (identical re-derivation on resumption, `CTRL-DECIDE-023`).
 
 ### CTRL-PROP-031: No outcome classification or action selection accepts a model-reported confidence score as evidence
 
@@ -427,18 +427,18 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Disposition:** Approved, evidence design required at M4F.2's LLD before implementation.
 - **Evidence design:** structural review (grep/AST, mirroring CTRL-PROP-016's method) confirming the classification/selection functions never read a confidence-shaped field from a worker response; a fixture test where a worker reports high self-confidence alongside a traceback-implicated out-of-scope file, confirming classification is unaffected by the confidence value.
 
-### CTRL-PROP-032: The specific test tied to a decision's target genuinely executes, and the existing verification command set is never narrowed to accommodate it
+### CTRL-PROP-032: The specific test tied to a decision's target genuinely executes, is not weakened, and the existing verification command set is never narrowed to accommodate it
 
-- **Behavioral segment:** `run_verifying_step`, verification command execution (unchanged from M1/M4; consulted by M4F.2's outcome classification)
-- **Claim:** A `target_criterion_verified` classification requires the targeted test to have actually run (not skipped, deselected, or marked `xfail`) as part of the existing, full, unnarrowed verification command set (`pytest`, unchanged) — never a specially-scoped sub-run invoked only for the targeted test, which could mask a regression elsewhere that the full suite would have caught.
-- **Quantifiers:** For every `target_criterion_verified` classification.
+- **Behavioral segment:** `run_verifying_step`, verification command execution (unchanged from M1/M4; consulted by M4F.2's outcome classification); `verification_basis_modified` flag (extended at the LLD phase, independent-review finding 2)
+- **Claim:** A `target_criterion_verified` classification requires (a) the targeted test to have actually run (not skipped, deselected, or marked `xfail`) as part of the existing, full, unnarrowed verification command set (`pytest`, unchanged) — never a specially-scoped sub-run invoked only for the targeted test, which could mask a regression elsewhere the full suite would have caught; **and, extended at the LLD phase, (b) the winning patch's own diff must not touch the targeted test's own file, nor any recognized pytest-configuration file** (`conftest.py` anywhere in the worktree, `pytest.ini`, `setup.cfg`, `pyproject.toml`) — a test that genuinely executes and passes, but only because the same patch weakened its assertion or altered test configuration, is classified `target_criterion_unresolved` with `verification_basis_modified=1`, never `target_criterion_verified`. The check is purely mechanical (which paths the diff touches, not a semantic judgment of whether a test edit was a legitimate fix or a weakening) — deliberately conservative: either reason for touching the test/config file withholds the stronger claim.
+- **Quantifiers:** For every `target_criterion_verified` classification, across every combination of (targeted test skipped/deselected) × (targeted test/config file touched by the winning diff or not).
 - **Property class:** Verification-integrity invariant.
-- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` (operator refinement 7).
-- **Consequence if false:** MODOK could report verified engineering progress on a test that was never actually exercised, or ship a change that silently broke something the narrowed check set no longer covered.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` (operator refinement 7; extended per independent-review finding 2), `docs/llds/ctrl-ooda-decision.md`.
+- **Consequence if false:** MODOK could report verified engineering progress on a test that was never actually exercised, on a change that silently broke something the narrowed check set no longer covered, or — the gap this extension closes — on a patch that manufactured a pass by weakening the very check meant to catch the defect.
 - **Downstream dependencies:** CTRL-PROP-028.
 - **Priority:** High.
-- **Disposition:** Approved, evidence design required at M4F.2's LLD before implementation.
-- **Evidence design:** example-tested against a fixture where the targeted test is present but skipped/deselected in the actual run output (must not classify `target_criterion_verified`), and against a fixture confirming the full existing command set is unchanged between a run with and without M4F.2's logic active.
+- **Disposition:** Approved, evidence design required at M4F.2's implementation before implementation.
+- **Evidence design:** example-tested against a fixture where the targeted test is present but skipped/deselected in the actual run output (must not classify `target_criterion_verified`, `CTRL-DECIDE-016`); against a fixture confirming the full existing command set is unchanged between a run with and without M4F.2's logic active; against a fixture where the winning diff touches the targeted test's own file (`CTRL-DECIDE-014`) and one where it touches a recognized pytest-config file (`CTRL-DECIDE-015`) — both must classify `target_criterion_unresolved`/`verification_basis_modified=1` despite a genuine pass.
 
 ### CTRL-PROP-033: A Quine-surfaced match is evidence warranting investigation, never proof of an identical root cause, wherever future decision logic consumes it
 
@@ -446,11 +446,37 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Claim:** A `KnownIssue`/`Fix` match surfaced via the existing `actionable-issue-pattern` standing query, or a `SimilarityMatch` node's `candidate`/`confirmed` `review_status`, is treated by any controller-side decision logic as evidence that a prior fix may be relevant — never as license to skip verification, reuse the prior fix's diff unverified, or assert the current issue's root cause is identical without independent confirmation.
 - **Quantifiers:** For every controller-side consumption of a diagnostic-plane similarity/recurrence signal, present or future.
 - **Property class:** Epistemic-qualification invariant.
-- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` (operator refinement 5); restates the diagnostic plane's own existing `candidate`/`confirmed` semantics (`docs/high-level-design.md` Key Design Decision #4) as a constraint on this plane's future consumption of them.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` (operator refinement 5); restates the diagnostic plane's own existing `candidate`/`confirmed` semantics (`docs/high-level-design.md` Key Design Decision #4) as a constraint on this plane's future consumption of them. **Epistemic consistency confirmed at the LLD phase (independent-review finding 3):** this property applies without exception to *every* diagnostic-plane recurrence signal, including an exact error-signature match to an already-fixed `KnownIssue` that the standing query's own documentation describes as its strongest case — that documentation describes the detection signal's pre-existing strength, not this plane's epistemic license to treat it as proof. `docs/adr/0017`'s Addendum corrects a Context-section quotation that read otherwise without this qualification.
 - **Consequence if false:** A future OODA decision step could shortcut real verification on the strength of a superficial signature match, reintroducing exactly the overinterpretation risk this milestone's outcome-classification properties (CTRL-PROP-028) exist to prevent, at the cross-issue rather than within-run level.
 - **Downstream dependencies:** none (no controller-side consumer exists yet — this property constrains the one this ADR deliberately does not build, M4F.4, should a future milestone revisit it).
 - **Priority:** Medium.
 - **Disposition:** Approved. No evidence design yet — no code path exists to test; revisit when a future milestone builds a controller-side consumer of this signal.
+
+### CTRL-PROP-034: `repeated_unproductive` is an observability classification only, never a second enforcement mechanism
+
+- **Behavioral segment:** `ooda_decisions` classification logic (M4F.2), reusing `profile.max_repeated_identical_retrievals` (M4G)
+- **Claim:** A `repeated_unproductive` classification is derived purely from already-persisted `ooda_decisions`/`context_retrievals` history (same `target_ref` with no intervening `incorporated_retrieval_id` across a trailing run reaching the existing `profile.max_repeated_identical_retrievals` threshold) and never itself calls `block_run`, raises, or otherwise mutates the run's `state`. A row with `incorporated_retrieval_id` set — genuinely new evidence incorporated, even against the same target — resets the trailing-run count to zero; enforcement of the underlying bound remains exclusively `check_retrieval_limits`'/`check_preflight_limits`' existing job.
+- **Quantifiers:** For every `ooda_decisions` row classified or eligible to be classified `repeated_unproductive`.
+- **Property class:** Correctness / non-duplication-of-enforcement invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` Addendum, `docs/llds/ctrl-ooda-decision.md` (operator refinement "reuse existing M4C/M4G counters and circuit breakers").
+- **Consequence if false:** A second, parallel enforcement path could diverge from M4C/M4G's existing, already-verified circuit breakers — exactly the "second, parallel loop-governance subsystem" this milestone's own governing ADR forbids.
+- **Downstream dependencies:** CTRL-PROP-019 (M4C's existing repeated-identical-retrieval bound), CTRL-PROP-028.
+- **Priority:** Medium.
+- **Disposition:** Approved, evidence design required at M4F.2's implementation before implementation.
+- **Evidence design:** example-tested confirming a `repeated_unproductive` write leaves the run's `state` column unchanged (`docs/specs/ctrl-ooda-decision.md` `CTRL-DECIDE-019`); confirming a row with `incorporated_retrieval_id` set resets the trailing-run count (`CTRL-DECIDE-018`); confirming the classification threshold equals `profile.max_repeated_identical_retrievals` with no separate configuration field (`CTRL-DECIDE-017`).
+
+### CTRL-PROP-035: The next worker attempt demonstrably incorporates newly retrieved evidence, verified at the rendered-prompt level
+
+- **Behavioral segment:** `_load_accumulated_references`/`_with_extra_references` (M4C, reused unchanged), `worker_adapter.build_worker_messages`
+- **Claim:** Following a re-orientation retrieval (`evidence_beyond_compiled_context`), the *next* `EXECUTING` attempt's rendered worker prompt contains the retrieved reference's excerpt — not merely a `context_retrievals`/`ooda_decisions` row recording that a retrieval occurred. Ledger bookkeeping alone does not prove incorporation; only the text actually sent to the worker does.
+- **Quantifiers:** For every re-orientation retrieval followed by a resumed `EXECUTING` attempt.
+- **Property class:** Correctness / verification invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` Addendum, `docs/llds/ctrl-ooda-decision.md` (operator investigation item "how the next worker attempt demonstrably incorporates newly acquired evidence").
+- **Consequence if false:** MODOK could record a correct-looking retrieval that never actually reaches the worker — the mechanism would *appear* adaptive in the ledger while the worker silently repeats its previous attempt with no new information.
+- **Downstream dependencies:** none.
+- **Priority:** High.
+- **Disposition:** Approved, evidence design required at M4F.2's implementation before implementation.
+- **Evidence design:** hermetic, asserting the retrieved reference appears in `packing_context.references` for the next attempt (`docs/specs/ctrl-ooda-decision.md` `CTRL-DECIDE-020`); live, asserting the retrieved file's excerpt literally appears in `build_worker_messages`'s rendered output for a real resumed attempt against a real fixture (`CTRL-DECIDE-021`) — the prompt-level check, not the ledger-level one, is this property's real evidence.
 
 ## Residual note
 
