@@ -22,3 +22,4 @@ Numbered, append-only. A *settled* decision is never edited in place — if it c
 | [0014](0014-bifrost-native-gateway-supersedes-litellm.md) | Bifrost as the native gateway backend; SQLite accounting; supersedes LiteLLM/Postgres/Docker (supersedes 0012, 0013; touches 0006) | Accepted |
 | [0015](0015-bounded-iterative-context-retrieval.md) | Bounded iterative context retrieval resumes through the existing RETRY_WAIT edge | Accepted |
 | [0016](0016-cognitive-resource-governance.md) | Configurable resource profiles, assignment-level usage accounting, and a consolidated circuit breaker (amends 0006, 0011, 0014) | Accepted |
+| [0017](0017-evidence-driven-ooda-execution.md) | Evidence-driven OODA execution — decision/outcome traceability and contradiction-triggered re-orientation, reusing the existing controller lifecycle (extends 0006, 0016; no state-machine or write-interface changes) | Accepted |

@@ -365,7 +365,7 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 ### CTRL-PROP-027: A decision record always names the specific uncertainty, acceptance criterion, or file it targets
 
 - **Behavioral segment:** New decision/outcome activity table (M4F.1), consulted from `execution.py`'s existing dispatch/retry logic
-- **Claim:** No decision record is ever created with a generic or absent justification — each one names the specific target (an acceptance criterion, a file, or a prior `new_evidence_outside_scope` reference) the action is meant to address. This is a precondition for CTRL-PROP-028's relevance-checked classification, not decorative metadata.
+- **Claim:** No decision record is ever created with a generic or absent justification — each one names the specific target (an acceptance criterion, a file, or a prior `evidence_beyond_compiled_context` reference) the action is meant to address. This is a precondition for CTRL-PROP-028's relevance-checked classification, not decorative metadata.
 - **Quantifiers:** For every dispatch decision recorded by M4F's new logic, across every run.
 - **Property class:** Provenance / decision-traceability invariant.
 - **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md`.
@@ -377,8 +377,8 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 
 ### CTRL-PROP-028: Outcome classification never asserts an unverified root-cause conclusion, and only classifies against verification evidence relevant to the targeted criterion
 
-- **Behavioral segment:** Outcome classification (M4F.1/M4F.2) — `new_evidence_outside_scope` / `verification_failed_in_scope` / `target_criterion_verified` / `target_criterion_unresolved` / `repeated_unproductive`
-- **Claim:** A traceback referencing a file outside the current work packet's context is classified only as `new_evidence_outside_scope` — evidence that further investigation may be useful — never as proof the original basis was wrong or that the referenced file contains the root cause. `target_criterion_verified` is asserted only when the *specific* test tied to the decision's named target (identified by node ID from the existing, unnarrowed verification run) is confirmed to have flipped from failing to passing — never from a blanket "the suite exited 0" signal, which could pass for reasons unrelated to the targeted criterion.
+- **Behavioral segment:** Outcome classification (M4F.1/M4F.2) — `evidence_beyond_compiled_context` / `verification_failed_within_compiled_context` / `target_criterion_verified` / `target_criterion_unresolved` / `repeated_unproductive`
+- **Claim:** A traceback referencing a file outside the current work packet's *compiled context* is classified only as `evidence_beyond_compiled_context` — evidence that further investigation may be useful, and nothing more. This label states only that the reference was absent from what happened to be compiled into this attempt's packet; it is never a claim about the run's *authorized investigation scope* (CTRL-PROP-029 governs that, separately, at the moment retrieval is attempted), and never a claim that the original basis was wrong or that the referenced file contains the root cause. `target_criterion_verified` is asserted only when the *specific* test tied to the decision's named target (identified by node ID from the existing, unnarrowed verification run) is confirmed to have flipped from failing to passing — never from a blanket "the suite exited 0" signal, which could pass for reasons unrelated to the targeted criterion.
 - **Quantifiers:** For every outcome classification produced by M4F's logic, across every combination of traceback content and verification result.
 - **Property class:** Epistemic-qualification / correctness invariant.
 - **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` (operator refinement 1 and refinement 7's relevance requirement).
@@ -386,7 +386,7 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Downstream dependencies:** CTRL-PROP-027, CTRL-PROP-032.
 - **Priority:** High.
 - **Disposition:** Approved, evidence design required at M4F.2's LLD before implementation.
-- **Evidence design:** example-tested against a fixture where the full suite passes but the specific targeted test was never run/selected (must not classify `target_criterion_verified`); against a fixture where an implicated file is retrieved but the next attempt still fails (must classify `verification_failed_in_scope` or `target_criterion_unresolved`, never a confirmation).
+- **Evidence design:** example-tested against a fixture where the full suite passes but the specific targeted test was never run/selected (must not classify `target_criterion_verified`); against a fixture where an implicated file is retrieved but the next attempt still fails (must classify `verification_failed_within_compiled_context` or `target_criterion_unresolved`, never a confirmation).
 
 ### CTRL-PROP-029: Evidence retrieved via traceback-triggered re-orientation never expands a run's writable paths or authorized permissions, and traceback content is always treated as untrusted input
 
