@@ -40,9 +40,28 @@ TRANSITIONS: dict[str, set[str]] = {
     "RETRY_WAIT": {"EXECUTING"},
     "VERIFYING": {"REVIEW_READY", "FAILED"},
     "REVIEW_READY": {"COMPLETED"},
+    # M4G (ADR-0016's correction to its own Decision 1; docs/llds/
+    # ctrl-resource-guard.md): one new, narrowly-gated edge. The ONLY
+    # caller in this codebase that invokes transition(run_id, "EXECUTING")
+    # against a BLOCKED run is resume_from_budget_extension below, which
+    # checks blocked_reason and an authorized budget_extensions record
+    # before ever reaching this edge -- BLOCKED is still terminal from
+    # every other call site's point of view (CTRL-RUN-031).
+    "BLOCKED": {"EXECUTING"},
 }
 
 TERMINAL_STATES = frozenset({"COMPLETED", "REJECTED", "FAILED", "CANCELLED", "BLOCKED"})
+
+# M4G: the only blocked_reason PREFIXES resume_from_budget_extension will
+# act on -- every resource_guard-triggered BLOCKED reason starts with
+# "budget_exhausted: " (wall-clock, assignment token/cloud, context-
+# retrieval, repeated-identical -- any exhausted bound an operator might
+# legitimately extend), and a plain operator pause is exactly
+# "paused_by_operator". Revocation ("revoked") and staleness
+# ("stale: ...") reasons are deliberately absent -- those BLOCKED causes
+# stay exactly as unresumable as docs/llds/ctrl-run-ledger.md already
+# documents (CTRL-RUN-030).
+RESUMABLE_BLOCKED_REASON_PREFIXES = ("budget_exhausted", "paused_by_operator")
 
 
 class InvalidTransitionError(Exception):
@@ -96,7 +115,11 @@ def _connect(path: Path | None) -> sqlite3.Connection:
             updated_at TEXT NOT NULL,
             blocked_reason TEXT,
             context_retrieval_count INTEGER NOT NULL DEFAULT 0,
-            execution_started_at TEXT
+            execution_started_at TEXT,
+            resource_profile TEXT NOT NULL DEFAULT 'engineering',
+            assignment_token_budget INTEGER,
+            assignment_cloud_budget_usd REAL,
+            parent_run_id TEXT
         )
         """
     )
@@ -126,7 +149,42 @@ def _connect(path: Path | None) -> sqlite3.Connection:
         )
         """
     )
+    # M4G (CTRL-PROP-017, CTRL-RUN-027): pointers/aggregates only -- never
+    # the content of any inference call. bifrost_log_id UNIQUE is the
+    # mechanism preventing double-counting across retries, restarts, and
+    # repeated reconciliation calls (CTRL-PROP-022).
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS usage_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            bifrost_log_id INTEGER NOT NULL UNIQUE,
+            tokens_prompt INTEGER NOT NULL DEFAULT 0,
+            tokens_completion INTEGER NOT NULL DEFAULT 0,
+            tokens_reasoning INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0.0,
+            recorded_at TEXT NOT NULL
+        )
+        """
+    )
+    # M4G (CTRL-RUN-029): every operator-authorized budget extension,
+    # pause-record, or resume is its own permanent row -- never
+    # overwritten, never deleted.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS budget_extensions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            extension_type TEXT NOT NULL,
+            amount REAL,
+            authorized_by TEXT NOT NULL,
+            justification TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
     _migrate_runs_table_for_m4c(conn, db_path, db_existed_before_connect)
+    _migrate_runs_table_for_m4g(conn, db_path, db_existed_before_connect)
     conn.commit()
     return conn
 
@@ -154,6 +212,41 @@ def _migrate_runs_table_for_m4c(conn: sqlite3.Connection, db_path: Path, db_exis
         conn.execute("ALTER TABLE runs ADD COLUMN context_retrieval_count INTEGER NOT NULL DEFAULT 0")
     if "execution_started_at" in missing:
         conn.execute("ALTER TABLE runs ADD COLUMN execution_started_at TEXT")
+
+
+# @spec CTRL-RUN-025
+def _migrate_runs_table_for_m4g(conn: sqlite3.Connection, db_path: Path, db_existed_before_connect: bool) -> None:
+    """Idempotent ALTER TABLE for a `runs` table predating M4G's four new
+    columns -- a no-op for a fresh database (CREATE TABLE IF NOT EXISTS
+    above already declares all four). Same backup-before-migrate
+    discipline as _migrate_runs_table_for_m4c, a distinct backup file."""
+    existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    missing = [
+        col
+        for col in (
+            "resource_profile",
+            "assignment_token_budget",
+            "assignment_cloud_budget_usd",
+            "parent_run_id",
+        )
+        if col not in existing_cols
+    ]
+    if not missing:
+        return
+
+    if db_existed_before_connect:
+        backup_path = db_path.with_name(db_path.name + ".pre-m4g.bak")
+        if not backup_path.exists():
+            shutil.copy2(db_path, backup_path)
+
+    if "resource_profile" in missing:
+        conn.execute("ALTER TABLE runs ADD COLUMN resource_profile TEXT NOT NULL DEFAULT 'engineering'")
+    if "assignment_token_budget" in missing:
+        conn.execute("ALTER TABLE runs ADD COLUMN assignment_token_budget INTEGER")
+    if "assignment_cloud_budget_usd" in missing:
+        conn.execute("ALTER TABLE runs ADD COLUMN assignment_cloud_budget_usd REAL")
+    if "parent_run_id" in missing:
+        conn.execute("ALTER TABLE runs ADD COLUMN parent_run_id TEXT")
 
 
 def create_run_from_candidate(
@@ -319,11 +412,24 @@ def authorize(
 
 
 def check_before_execution(
-    run_id: str, live: LiveIssueState, *, path: Path | None = None
+    run_id: str,
+    live: LiveIssueState,
+    *,
+    profile=None,  # modok_controller.policy.ResourceProfile | None -- M4G, CTRL-RUN-026
+    path: Path | None = None,
 ) -> ExecGateOutcome:
     """Second gate -- AUTHORIZED -> EXECUTING, and re-checked at every
     subsequent capability/worker-call boundary during EXECUTING/VERIFYING
-    by calling this again before each call. CTRL-RUN-011 through 014."""
+    by calling this again before each call. CTRL-RUN-011 through 014.
+
+    M4G: when `profile` is given and this call is the run's first
+    AUTHORIZED -> EXECUTING transition, pins resource_profile/
+    assignment_token_budget/assignment_cloud_budget_usd alongside
+    execution_started_at -- same "once only, never recomputed on a later
+    RETRY_WAIT -> EXECUTING re-entry" discipline (CTRL-RUN-026), so a
+    later policy change never silently moves this run's own goalposts.
+    `profile=None` (the default, and every pre-M4G caller) leaves these
+    three columns at their schema defaults, unchanged from before."""
     run = get_run(run_id, path=path)
     assert run is not None
     current_state = run["state"]
@@ -361,9 +467,23 @@ def check_before_execution(
         # every repair/retrieval and never actually bound anything.
         conn = _connect(path)
         try:
-            conn.execute(
-                "UPDATE runs SET execution_started_at = ? WHERE run_id = ?", (_now(), run_id)
-            )
+            if profile is not None:
+                # @spec CTRL-RUN-026
+                conn.execute(
+                    "UPDATE runs SET execution_started_at = ?, resource_profile = ?, "
+                    "assignment_token_budget = ?, assignment_cloud_budget_usd = ? WHERE run_id = ?",
+                    (
+                        _now(),
+                        profile.name,
+                        profile.assignment_token_budget,
+                        profile.assignment_cloud_budget_usd,
+                        run_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE runs SET execution_started_at = ? WHERE run_id = ?", (_now(), run_id)
+                )
             conn.commit()
         finally:
             conn.close()
@@ -470,3 +590,165 @@ def load_context_retrievals(run_id: str, *, path: Path | None = None) -> list[di
         return [dict(row) for row in rows]
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# M4G: cognitive resource governance -- assignment-level usage accounting
+# and operator-authorized budget extensions. See docs/llds/
+# ctrl-resource-guard.md.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class UsageTotals:
+    tokens_prompt: int = 0
+    tokens_completion: int = 0
+    tokens_reasoning: int = 0
+    cost_usd: float = 0.0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.tokens_prompt + self.tokens_completion + self.tokens_reasoning
+
+
+# @spec CTRL-RUN-027
+def record_usage_event(
+    run_id: str,
+    bifrost_log_id: int,
+    tokens_prompt: int,
+    tokens_completion: int,
+    tokens_reasoning: int,
+    cost_usd: float,
+    *,
+    path: Path | None = None,
+) -> None:
+    """INSERT OR IGNORE on bifrost_log_id's UNIQUE constraint -- a
+    bifrost_log_id already recorded (for this run or, in principle, any
+    other -- the constraint is global, matching "one Bifrost log row is
+    one real inference call, attributable to exactly one run") inserts
+    nothing rather than raising or overwriting. This is the mechanism
+    CTRL-PROP-022 (no double-counting on reconciliation/restart) rests
+    on."""
+    conn = _connect(path)
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO usage_events "
+            "(run_id, bifrost_log_id, tokens_prompt, tokens_completion, tokens_reasoning, cost_usd, recorded_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (run_id, bifrost_log_id, tokens_prompt, tokens_completion, tokens_reasoning, cost_usd, _now()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# @spec CTRL-RUN-028
+def load_usage_totals(run_id: str, *, path: Path | None = None) -> UsageTotals:
+    """Sum across every usage_events row for this run_id -- a zero-valued
+    UsageTotals, never None or a raised error, when none exist yet."""
+    conn = _connect(path)
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(tokens_prompt), 0), COALESCE(SUM(tokens_completion), 0), "
+            "COALESCE(SUM(tokens_reasoning), 0), COALESCE(SUM(cost_usd), 0.0) "
+            "FROM usage_events WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        return UsageTotals(
+            tokens_prompt=row[0], tokens_completion=row[1], tokens_reasoning=row[2], cost_usd=row[3]
+        )
+    finally:
+        conn.close()
+
+
+def update_assignment_budget(
+    run_id: str,
+    *,
+    token_budget: int | None = None,
+    cloud_budget_usd: float | None = None,
+    path: Path | None = None,
+) -> None:
+    """M4G: applies an operator-authorized budget extension's new ceiling.
+    Exactly one of token_budget/cloud_budget_usd is expected non-None per
+    call (the CLI layer enforces this); called only after
+    record_budget_extension has already recorded the authorizing event."""
+    conn = _connect(path)
+    try:
+        if token_budget is not None:
+            conn.execute(
+                "UPDATE runs SET assignment_token_budget = ? WHERE run_id = ?", (token_budget, run_id)
+            )
+        if cloud_budget_usd is not None:
+            conn.execute(
+                "UPDATE runs SET assignment_cloud_budget_usd = ? WHERE run_id = ?",
+                (cloud_budget_usd, run_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# @spec CTRL-RUN-029
+def record_budget_extension(
+    run_id: str,
+    extension_type: str,
+    amount: float | None,
+    authorized_by: str,
+    justification: str,
+    *,
+    path: Path | None = None,
+) -> None:
+    """Every extension/pause/resume is its own permanent row -- never
+    overwritten or deleted. `authorized_by` is trusted by this function as
+    already-verified (the CLI layer, modok_controller.cli, is responsible
+    for the is_authorized_actor/allowlist check -- CTRL-BUDGET-011 --
+    before ever calling this)."""
+    conn = _connect(path)
+    try:
+        conn.execute(
+            "INSERT INTO budget_extensions "
+            "(run_id, extension_type, amount, authorized_by, justification, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (run_id, extension_type, amount, authorized_by, justification, _now()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _has_budget_extension(conn: sqlite3.Connection, run_id: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM budget_extensions WHERE run_id = ? LIMIT 1", (run_id,)
+    ).fetchone()
+    return row is not None
+
+
+# @spec CTRL-RUN-030, CTRL-RUN-031
+def resume_from_budget_extension(run_id: str, *, path: Path | None = None) -> None:
+    """The one narrowly-gated path to the BLOCKED -> EXECUTING edge
+    (ADR-0016's correction to its own Decision 1). Requires, checked here
+    rather than trusted from the caller: the run's blocked_reason is a
+    member of RESUMABLE_BLOCKED_REASON_PREFIXES, and at least one budget_extensions
+    row exists for this run_id. Revocation/stale-authorization BLOCKED
+    runs have no path here and remain exactly as unresumable as
+    docs/llds/ctrl-run-ledger.md already documents. Raises
+    InvalidTransitionError (the existing exception, not a new one) if
+    either precondition fails."""
+    run = get_run(run_id, path=path)
+    if run is None:
+        raise InvalidTransitionError(f"no such run: {run_id}")
+    blocked_reason = run["blocked_reason"] or ""
+    if not blocked_reason.startswith(RESUMABLE_BLOCKED_REASON_PREFIXES):
+        raise InvalidTransitionError(
+            f"resume_from_budget_extension: run {run_id} has blocked_reason "
+            f"{run['blocked_reason']!r}, not resumable"
+        )
+    conn = _connect(path)
+    try:
+        if not _has_budget_extension(conn, run_id):
+            raise InvalidTransitionError(
+                f"resume_from_budget_extension: no authorized budget_extensions record for run {run_id}"
+            )
+    finally:
+        conn.close()
+    transition(run_id, "EXECUTING", reason="budget extension authorized", path=path)

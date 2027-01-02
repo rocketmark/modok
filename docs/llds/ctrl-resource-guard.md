@@ -124,7 +124,8 @@ controller/src/modok_controller/
                            #   resume_from_budget_extension, TRANSITIONS["BLOCKED"] edge
     resource_guard.py     # NEW -- the consolidated circuit breaker
     orchestrator.py        # + lease acquire/release around EXECUTING dispatch; calls resource_guard
-    execution.py           # resource_guard.check_limits replaces the 3 scattered M4C-era checks;
+    execution.py           # resource_guard.check_preflight_limits/check_retrieval_limits replace the
+                           #  3 scattered M4C-era checks;
                            #  MAX_* module constants become resource_guard's profile-resolved fallbacks
     cli.py                 # + `budget show|extend`, `pause`, `resume` commands
 ```
@@ -167,45 +168,64 @@ def resolve_profile(self, project_slug: str) -> ResourceProfile:
 
 ### `resource_guard.py` (new)
 
+**Two entry points, not one — found necessary while drafting this section.** An earlier draft of this LLD proposed a single `check_limits` evaluating all five bounds upfront, before any worker call. That can't work for two of them: whether a context-retrieval request will even occur, and which reference it names, is only known *after* the worker responds `needs_more_context` — checking the retrieval-iteration and repeated-identical bounds before that response would either mean checking them meaninglessly early (nothing to compare the "repeated" request against yet) or checking them twice. The three bounds that *are* knowable before any call (repair attempts so far, wall-clock elapsed, assignment usage so far) are genuinely a preflight gate; the two retrieval-specific bounds are genuinely a decision gate for one specific incoming request. Splitting them is not a stylistic choice — it reflects when each check's inputs actually exist.
+
 ```python
 @dataclass(frozen=True)
 class GuardOutcome:
     allowed: bool
     reason: str | None = None   # populated only when allowed=False
 
-def check_limits(
+def check_preflight_limits(
     run: dict,
     profile: ResourceProfile,
     *,
     reconcile_assignment_usage_fn=reconcile_assignment_usage,
+) -> GuardOutcome:
+    """Called once by _advance_run, immediately before dispatching a
+    worker call for a run at EXECUTING (replacing that call site's
+    existing bare `retry_count >= MAX_REPAIR_ATTEMPTS` check) and again
+    after a failed VERIFYING step before deciding RETRY_WAIT vs. FAILED
+    (replacing that call site's identical existing check). Checks, in
+    cheapest-first order:
+
+    1. repair attempts >= profile.max_repair_attempts                  -> existing M4.4 check, relocated
+    2. wall-clock elapsed > profile.max_execution_wallclock_seconds     -> existing M4C check, relocated
+    3. assignment usage (reconciled) >= assignment_token_budget or
+       >= assignment_cloud_budget_usd                                   (NEW, the only check that
+       does file I/O -- deliberately last)
+
+    Any failing check returns GuardOutcome(allowed=False, reason=<specific>)
+    immediately. reconcile_assignment_usage_fn raising
+    (Bifrost unreadable/unconfirmable) is treated identically to "budget
+    exhausted", per CTRL-PROP-021 -- never re-raised past this function,
+    never treated as "usage unknown, permit the call"."""
+
+def check_retrieval_limits(
+    run: dict,
+    profile: ResourceProfile,
+    *,
     load_context_retrievals_fn=load_context_retrievals,
     db_path: Path | None = None,
 ) -> GuardOutcome:
-    """Consulted at the same points check_before_execution already re-checks
-    authorization (ADR-0009) -- immediately before each worker-call
-    dispatch and before honoring a needs_more_context request. Checks, in
-    cheapest-first order (no capability/network call before a pure local
-    check can already decide):
+    """Called only from _handle_needs_more_context, once a worker has
+    actually responded needs_more_context and before deciding whether to
+    honor that specific request. Checks, in cheapest-first order:
 
-    1. repair attempts  >= profile.max_repair_attempts          -> existing M4.4 check, unchanged home
-    2. context retrievals >= profile.max_context_retrievals      -> existing M4C check, unchanged home
-    3. repeated-identical retrieval run-length > profile.max_repeated_identical_retrievals (NEW)
-    4. wall-clock elapsed > profile.max_execution_wallclock_seconds -> existing M4C check, unchanged home
-    5. assignment usage (reconciled) >= assignment_token_budget or >= assignment_cloud_budget_usd (NEW,
-       the only check that makes a network/file call -- deliberately last)
+    1. context retrievals >= profile.max_context_retrievals             -> existing M4C check, relocated
+    2. repeated-identical retrieval run-length >
+       profile.max_repeated_identical_retrievals                        (NEW)
 
-    Any failing check returns GuardOutcome(allowed=False, reason=<specific>)
-    immediately -- never evaluates the rest. reconcile_assignment_usage_fn
-    raising (Bifrost unreadable/unconfirmable) is treated identically to
-    "budget exhausted", per CTRL-PROP-021 -- never re-raised past this
-    function as an unhandled error, and never treated as "usage unknown,
-    permit the call"."""
+    check_retrieval_limits does no file I/O and never calls
+    reconcile_assignment_usage_fn -- assignment-budget exhaustion is
+    check_preflight_limits' concern, already evaluated before this
+    attempt's worker call was ever dispatched."""
 
 def repeated_identical_retrieval_run_length(retrievals: list[dict]) -> int:
     """Length of the trailing run of identical requested_reference values
     in a context_retrievals history already in first-requested-first
     order -- e.g. [a, b, b, b] -> 3, [a, b, a] -> 1. Pure function, no I/O,
-    exists separately from check_limits for direct unit testing."""
+    exists separately from check_retrieval_limits for direct unit testing."""
 
 def reconcile_assignment_usage(
     run_id: str,
@@ -230,10 +250,10 @@ def reconcile_assignment_usage(
 ### `run_ledger.py` additions
 
 ```python
-RESUMABLE_BLOCKED_REASONS = frozenset({"budget_exhausted", "paused_by_operator"})
+RESUMABLE_BLOCKED_REASON_PREFIXES = frozenset({"budget_exhausted", "paused_by_operator"})
 
 def resume_from_budget_extension(run_id: str, *, path: Path | None = None) -> None:
-    """Requires: run.blocked_reason in RESUMABLE_BLOCKED_REASONS, and at
+    """Requires: run.blocked_reason in RESUMABLE_BLOCKED_REASON_PREFIXES, and at
     least one budget_extensions row exists for this run_id with
     extension_type in ("extend_tokens", "extend_cloud_usd", "resume") --
     checked here, not trusted from the caller, so this function alone is
@@ -245,7 +265,7 @@ def resume_from_budget_extension(run_id: str, *, path: Path | None = None) -> No
     budget_extensions record -- a bare "resume" extension_type with
     amount=None is that record for the pause case, no new table needed.
     Revocation and stale-authorization BLOCKED runs are not in
-    RESUMABLE_BLOCKED_REASONS and have no path here. Raises
+    RESUMABLE_BLOCKED_REASON_PREFIXES and have no path here. Raises
     InvalidTransitionError (reusing the existing exception, not a new
     one) if either precondition fails. On success: transition(run_id,
     "EXECUTING", reason="budget extension authorized", path=path)."""
@@ -266,15 +286,25 @@ def load_usage_totals(run_id: str, *, path: Path | None = None) -> UsageTotals: 
 
 ### `execution.py` / `orchestrator.py` wiring
 
-`run_executing_step` gains a `resource_guard_fn` parameter (same DI convention as every other injectable dependency in this module) called once, immediately after the existing wall-clock check and before `compile_context_fn`:
+`orchestrator._advance_run` resolves `profile = policy.resolve_profile(run["project_slug"])` once per call and threads it through. At its `EXECUTING`-entry branch (replacing the existing bare `retry_count >= MAX_REPAIR_ATTEMPTS` check) and again after a failed `VERIFYING` step (replacing that branch's identical existing check):
 
 ```python
-guard_outcome = resource_guard_fn(run, profile)
+guard_outcome = check_preflight_limits_fn(run, profile)
 if not guard_outcome.allowed:
-    return StepResult(outcome="blocked", reason=guard_outcome.reason)
+    block_run(run_id, guard_outcome.reason, path=path)   # or fail_run, matching each call site's existing choice
+    _cleanup_run_worktree(run, policy, path=path)
+    return
 ```
 
-The three checks `resource_guard.check_limits` now performs (repair attempts, context retrievals, wall-clock) are *removed* from their current scattered call sites (`execution.py:212-213`, `:128-136`; `orchestrator.py:129-132`, `:162-165`) and not duplicated — `check_limits` becomes the one place, not an additional place. `orchestrator._advance_run`'s own `retry_count >= MAX_REPAIR_ATTEMPTS` check at its `EXECUTING`-entry and post-`VERIFYING` branches is replaced by a call to the same `resource_guard_fn` (profile now threaded through `_advance_run` via `policy.resolve_profile(project_slug)`).
+`execution.py`'s own standalone wall-clock check (`:212-213`) is *removed*, not duplicated — it is now exclusively `check_preflight_limits`' concern, evaluated before `run_executing_step_fn` is even called. `run_executing_step` gains a `profile: ResourceProfile` parameter (defaulting to `ResourceProfile(name="engineering")`, today's exact hardcoded values, so every existing call site that doesn't pass one keeps current behavior unchanged) and a `resource_guard_fn` parameter (defaulting to `check_retrieval_limits`), called from `_handle_needs_more_context` in place of its current bare `context_retrieval_count >= MAX_CONTEXT_RETRIEVALS` comparison:
+
+```python
+def _handle_needs_more_context(run, ..., profile, resource_guard_fn=check_retrieval_limits, ...):
+    guard_outcome = resource_guard_fn(run, profile)
+    if not guard_outcome.allowed:
+        return StepResult(outcome="blocked", reason=guard_outcome.reason)
+    ...  # unchanged from here: resolve, record, increment, return retry
+```
 
 `orchestrator._advance_run`'s `EXECUTING` branch wraps the worker-call dispatch with the existing (previously-unused) lease functions:
 
@@ -312,9 +342,11 @@ Checked against both paths this deployment actually uses:
 ## Open Questions & Future Decisions
 
 ### Resolved
-1. ✅ Whether `resource_guard.check_limits` should also subsume the authorization re-check (`check_before_execution`) into one combined function. Kept separate: authorization (ADR-0009, "is this still allowed to run at all") and resource governance (ADR-0016, "has this run's budget run out") are different questions with different authorities and different failure semantics (`REJECTED`/`CANCELLED`/`BLOCKED:stale` vs. `BLOCKED:budget_exhausted`) — merging them would make `check_before_execution`'s already-dense logic harder to reason about for no behavioral gain.
+1. ✅ Whether `resource_guard.check_preflight_limits` should also subsume the authorization re-check (`check_before_execution`) into one combined function. Kept separate: authorization (ADR-0009, "is this still allowed to run at all") and resource governance (ADR-0016, "has this run's budget run out") are different questions with different authorities and different failure semantics (`REJECTED`/`CANCELLED`/`BLOCKED:stale` vs. `BLOCKED:budget_exhausted`) — merging them would make `check_before_execution`'s already-dense logic harder to reason about for no behavioral gain.
 
 ### Deferred
+00. **`resume_from_budget_extension` does not re-verify live GitHub authorization state before resuming.** A budget-exhausted run already passed `check_before_execution`'s live re-check right up until it became `BLOCKED`, but time passes while an operator notices and extends it — in principle the issue's label or content could change in that window. Not newly solved here because no part of this plane has a real live-GitHub-state-fetch implementation yet (`CTRL-RUN-019`, blocked on provisioning the controller's own bot token since M0) — `resume_from_budget_extension` is exactly as live-unchecked as every other already-authorized resumption path in this codebase, not a new gap this milestone introduces. Revisit once `CTRL-RUN-019` lands: the natural fix is for the CLI's `resume`/`budget extend` commands to fetch and pass a `LiveIssueState` through to a `check_before_execution` call before `resume_from_budget_extension`, the same boundary every other EXECUTING-phase call already re-checks against.
+0. **Whether Bifrost's `logs` table carries a confirmed, stably-named per-request dollar-cost column.** M4D-R's own live verification confirmed `prompt_tokens`/`completion_tokens`/`total_tokens`/`session_id`/`content_hidden` against a real row, but never asserted a cost/spend column's name or presence — this milestone's acceptance gate doesn't require live cloud spend (every shipped profile's `assignment_cloud_budget_usd` defaults to `0.0`, already fail-closed for any nonzero cost regardless of whether it's measured). `reconcile_assignment_usage` tries a `cost` column and falls back to recording `0.0` (never "unlimited") if that column doesn't exist, rather than assuming a name unverified against a real Bifrost instance. Revisit with a live check against this deployment's actual `logs.db` schema before any profile sets a nonzero cloud budget for real.
 1. **Per-subtask budgets under a `parent_run_id`.** The column exists (M4G.8) and is threaded through `usage_events`' schema shape conceptually, but no code reads or enforces "a child's usage counts against its parent's budget" — that's M5 delegation logic, explicitly out of scope here.
 2. **A `modok-controller budget list` command showing every run's usage across a project.** Only `show`/`extend`/`pause`/`resume` for a single `run_id` are built — an aggregate view wasn't asked for and isn't needed by this milestone's acceptance gate.
 

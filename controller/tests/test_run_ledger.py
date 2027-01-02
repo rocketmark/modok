@@ -9,7 +9,7 @@ import sqlite3
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from modok_controller.policy import ActorType, ProjectPolicy
+from modok_controller.policy import ActorType, ProjectPolicy, ResourceProfile
 from modok_controller.run_ledger import (
     InvalidTransitionError,
     LiveIssueState,
@@ -21,9 +21,14 @@ from modok_controller.run_ledger import (
     get_run,
     increment_context_retrieval_count,
     load_context_retrievals,
+    load_usage_totals,
+    record_budget_extension,
     record_context_retrieval,
+    record_usage_event,
     release_lease,
+    resume_from_budget_extension,
     transition,
+    update_assignment_budget,
 )
 
 
@@ -144,7 +149,17 @@ def test_terminal_states_never_leave(tmp_path_factory, steps):
     for step in steps:
         current = get_run(key, path=path)["state"]
         if current in TERMINAL_STATES:
-            # Once terminal, no further transition should ever succeed.
+            # M4G (CTRL-RUN-031): BLOCKED -> EXECUTING is now the one
+            # narrowly-gated exception -- added to TRANSITIONS
+            # unconditionally (resume_from_budget_extension's own
+            # preconditions are an application-level check above this,
+            # not enforced by transition() itself), so it structurally
+            # succeeds here too. Every OTHER terminal state, and every
+            # OTHER step out of BLOCKED, must still raise -- the
+            # property this test protects is narrowed, not dropped.
+            if current == "BLOCKED" and step == "EXECUTING":
+                transition(key, step, path=path)
+                continue
             try:
                 transition(key, step, path=path)
                 assert False, f"transitioned out of terminal state {current} to {step}"
@@ -432,3 +447,201 @@ def test_existing_database_missing_m4c_columns_is_migrated_with_backup(tmp_path)
     backup_mtime = backup_path.stat().st_mtime
     get_run("r1", path=path)
     assert backup_path.stat().st_mtime == backup_mtime
+
+
+# ---------------------------------------------------------------------------
+# M4G: cognitive resource governance
+# ---------------------------------------------------------------------------
+
+
+def _authorized_run(path, **make_run_kwargs):
+    key = _make_run(path, **make_run_kwargs)
+    authorize(key, _policy(), _live(), path=path)
+    return key
+
+
+# @spec CTRL-RUN-025
+def test_m4g_migration_backs_up_and_adds_columns_on_pre_existing_database(tmp_path):
+    path = tmp_path / "run_state.db"
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        """
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY, admission_key TEXT NOT NULL UNIQUE, project_slug TEXT NOT NULL,
+            repo TEXT NOT NULL, ticket_id TEXT NOT NULL, state TEXT NOT NULL,
+            pinned_content_hash TEXT NOT NULL, issue_author TEXT, authorizing_actor TEXT,
+            authorization_evidence TEXT, lease_owner TEXT, lease_expires_at TEXT,
+            retry_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            blocked_reason TEXT, context_retrieval_count INTEGER NOT NULL DEFAULT 0,
+            execution_started_at TEXT
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO runs (run_id, admission_key, project_slug, repo, ticket_id, state, "
+        "pinned_content_hash, created_at, updated_at) VALUES "
+        "('r1', 'k1', 'stagehand', 'rocketmark/stagehand', '1', 'RECEIVED', 'h1', 't', 't')"
+    )
+    conn.commit()
+    conn.close()
+
+    run = get_run("r1", path=path)  # triggers the M4G migration
+    assert run["resource_profile"] == "engineering"
+    assert run["assignment_token_budget"] is None
+    assert run["assignment_cloud_budget_usd"] is None
+    assert run["parent_run_id"] is None
+
+    backup_path = path.with_name(path.name + ".pre-m4g.bak")
+    assert backup_path.exists()
+
+    backup_mtime = backup_path.stat().st_mtime
+    get_run("r1", path=path)
+    assert backup_path.stat().st_mtime == backup_mtime  # idempotent
+
+
+# @spec CTRL-RUN-026
+def test_check_before_execution_pins_profile_and_budgets_once(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _authorized_run(path)
+    profile = ResourceProfile(name="research", assignment_token_budget=500_000, assignment_cloud_budget_usd=2.5)
+
+    check_before_execution(key, _live(), profile=profile, path=path)
+    run = get_run(key, path=path)
+    assert run["resource_profile"] == "research"
+    assert run["assignment_token_budget"] == 500_000
+    assert run["assignment_cloud_budget_usd"] == 2.5
+
+    # A later RETRY_WAIT -> EXECUTING re-entry with a DIFFERENT profile
+    # must not re-pin -- same "once only" discipline as execution_started_at.
+    transition(key, "RETRY_WAIT", path=path)
+    different_profile = ResourceProfile(name="routine", assignment_token_budget=1, assignment_cloud_budget_usd=0.0)
+    check_before_execution(key, _live(), profile=different_profile, path=path)
+    run2 = get_run(key, path=path)
+    assert run2["resource_profile"] == "research"
+    assert run2["assignment_token_budget"] == 500_000
+
+
+# @spec CTRL-RUN-027
+def test_record_usage_event_ignores_duplicate_bifrost_log_id(tmp_path):
+    path = tmp_path / "run_state.db"
+    record_usage_event("run-1", 7, 10, 20, 0, 0.5, path=path)
+    record_usage_event("run-1", 7, 999, 999, 999, 99.0, path=path)  # same bifrost_log_id -- ignored
+
+    totals = load_usage_totals("run-1", path=path)
+    assert totals.tokens_prompt == 10
+    assert totals.tokens_completion == 20
+    assert totals.cost_usd == 0.5
+
+
+# @spec CTRL-RUN-028
+def test_load_usage_totals_is_zero_valued_for_unknown_run(tmp_path):
+    path = tmp_path / "run_state.db"
+    totals = load_usage_totals("never-existed", path=path)
+    assert totals.tokens_prompt == 0
+    assert totals.tokens_completion == 0
+    assert totals.tokens_reasoning == 0
+    assert totals.cost_usd == 0.0
+    assert totals.total_tokens == 0
+
+
+# @spec CTRL-RUN-029
+def test_record_budget_extension_never_overwrites_prior_rows(tmp_path):
+    path = tmp_path / "run_state.db"
+    record_budget_extension("run-1", "extend_tokens", 100, "alice", "more work needed", path=path)
+    record_budget_extension("run-1", "extend_tokens", 200, "alice", "still more", path=path)
+
+    conn = sqlite3.connect(str(path))
+    rows = conn.execute("SELECT amount FROM budget_extensions WHERE run_id = ? ORDER BY id", ("run-1",)).fetchall()
+    conn.close()
+    assert rows == [(100,), (200,)]
+
+
+# @spec CTRL-RUN-030
+def test_resume_from_budget_extension_raises_without_authorized_record(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _authorized_run(path)
+    check_before_execution(key, _live(), path=path)  # -> EXECUTING
+    from modok_controller.run_ledger import block_run
+
+    block_run(key, "budget_exhausted: assignment token budget exhausted (100/100)", path=path)
+
+    try:
+        resume_from_budget_extension(key, path=path)
+        assert False, "expected InvalidTransitionError: no budget_extensions record"
+    except InvalidTransitionError:
+        pass
+    assert get_run(key, path=path)["state"] == "BLOCKED"
+
+
+# @spec CTRL-RUN-030
+def test_resume_from_budget_extension_raises_for_non_resumable_blocked_reason(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _authorized_run(path)
+    check_before_execution(key, _live(), path=path)
+    from modok_controller.run_ledger import block_run
+
+    block_run(key, "revoked", path=path)
+    record_budget_extension(key, "resume", None, "alice", "trying anyway", path=path)
+
+    try:
+        resume_from_budget_extension(key, path=path)
+        assert False, "expected InvalidTransitionError: 'revoked' is not resumable"
+    except InvalidTransitionError:
+        pass
+    assert get_run(key, path=path)["state"] == "BLOCKED"
+
+
+# @spec CTRL-RUN-031
+def test_resume_from_budget_extension_succeeds_with_authorized_record(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _authorized_run(path)
+    check_before_execution(key, _live(), path=path)
+    from modok_controller.run_ledger import block_run
+
+    block_run(key, "budget_exhausted: assignment token budget exhausted (100/100)", path=path)
+    record_budget_extension(key, "extend_tokens", 500, "alice", "extend it", path=path)
+
+    resume_from_budget_extension(key, path=path)
+    assert get_run(key, path=path)["state"] == "EXECUTING"
+
+
+# @spec CTRL-RUN-031
+def test_resume_from_budget_extension_also_works_for_paused_by_operator(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _authorized_run(path)
+    check_before_execution(key, _live(), path=path)
+    from modok_controller.run_ledger import block_run
+
+    block_run(key, "paused_by_operator", path=path)
+    record_budget_extension(key, "resume", None, "alice", "resuming the pause", path=path)
+
+    resume_from_budget_extension(key, path=path)
+    assert get_run(key, path=path)["state"] == "EXECUTING"
+
+
+# @spec CTRL-RUN-032
+def test_parent_run_id_defaults_to_none(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _make_run(path)
+    assert get_run(key, path=path)["parent_run_id"] is None
+
+
+# @spec CTRL-RUN-033
+def test_update_assignment_budget_updates_only_the_given_field(tmp_path):
+    path = tmp_path / "run_state.db"
+    key = _authorized_run(path)
+    check_before_execution(
+        key, _live(),
+        profile=ResourceProfile(name="x", assignment_token_budget=100, assignment_cloud_budget_usd=1.0),
+        path=path,
+    )
+
+    update_assignment_budget(key, token_budget=9999, path=path)
+    run = get_run(key, path=path)
+    assert run["assignment_token_budget"] == 9999
+    assert run["assignment_cloud_budget_usd"] == 1.0  # unchanged
+
+    update_assignment_budget(key, cloud_budget_usd=5.0, path=path)
+    run2 = get_run(key, path=path)
+    assert run2["assignment_token_budget"] == 9999  # unchanged
+    assert run2["assignment_cloud_budget_usd"] == 5.0

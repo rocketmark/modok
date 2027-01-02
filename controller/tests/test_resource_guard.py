@@ -1,0 +1,397 @@
+"""Tests for modok_controller.resource_guard (M4G). Each test cites its
+EARS spec via @spec. See docs/llds/ctrl-resource-guard.md."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from modok_controller.policy import ResourceProfile
+from modok_controller.resource_guard import (
+    GuardOutcome,
+    ReconciliationUnavailableError,
+    check_preflight_limits,
+    check_retrieval_limits,
+    reconcile_assignment_usage,
+    repeated_identical_retrieval_run_length,
+)
+from modok_controller.run_ledger import load_usage_totals, record_usage_event
+
+
+def _profile(**overrides):
+    defaults = dict(
+        name="test",
+        max_repair_attempts=2,
+        max_context_retrievals=3,
+        max_repeated_identical_retrievals=2,
+        max_execution_wallclock_seconds=1800,
+        assignment_token_budget=None,
+        assignment_cloud_budget_usd=None,
+    )
+    defaults.update(overrides)
+    return ResourceProfile(**defaults)
+
+
+def _run(**overrides):
+    base = {
+        "run_id": "run-1",
+        "retry_count": 0,
+        "context_retrieval_count": 0,
+        "execution_started_at": None,
+        "assignment_token_budget": None,
+        "assignment_cloud_budget_usd": None,
+    }
+    base.update(overrides)
+    return base
+
+
+# ---------------------------------------------------------------------------
+# check_preflight_limits
+# ---------------------------------------------------------------------------
+
+
+# @spec CTRL-BUDGET-001
+def test_preflight_blocks_with_failed_terminal_when_repair_attempts_exhausted():
+    outcome = check_preflight_limits(_run(retry_count=2), _profile(max_repair_attempts=2))
+    assert outcome.allowed is False
+    assert outcome.terminal == "failed"
+    assert outcome.reason == "exhausted repair attempts without a passing patch"
+
+
+# @spec CTRL-BUDGET-002
+def test_preflight_blocks_on_wallclock_without_reaching_usage_check():
+    import datetime as real_datetime
+
+    long_ago = (
+        real_datetime.datetime.now(real_datetime.timezone.utc) - real_datetime.timedelta(seconds=2000)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    called = {"n": 0}
+
+    def exploding_reconcile(run_id):
+        called["n"] += 1
+        raise AssertionError("should not be called -- wall-clock check comes first")
+
+    outcome = check_preflight_limits(
+        _run(execution_started_at=long_ago),
+        _profile(max_execution_wallclock_seconds=1800),
+        reconcile_assignment_usage_fn=exploding_reconcile,
+    )
+
+    assert outcome.allowed is False
+    assert outcome.terminal == "blocked"
+    assert outcome.reason.startswith("budget_exhausted")
+    assert "wall-clock" in outcome.reason
+    assert called["n"] == 0
+
+
+# @spec CTRL-BUDGET-003
+def test_preflight_skips_reconciliation_entirely_when_no_assignment_budget_configured():
+    called = {"n": 0}
+
+    def exploding_reconcile(run_id):
+        called["n"] += 1
+        raise AssertionError("should not be called -- no assignment budget configured")
+
+    outcome = check_preflight_limits(
+        _run(assignment_token_budget=None, assignment_cloud_budget_usd=None),
+        _profile(),
+        reconcile_assignment_usage_fn=exploding_reconcile,
+    )
+
+    assert outcome.allowed is True
+    assert called["n"] == 0
+
+
+# @spec CTRL-BUDGET-003
+def test_preflight_blocks_when_reconciled_token_usage_meets_budget():
+    from modok_controller.run_ledger import UsageTotals
+
+    outcome = check_preflight_limits(
+        _run(assignment_token_budget=100),
+        _profile(),
+        reconcile_assignment_usage_fn=lambda run_id: UsageTotals(tokens_prompt=60, tokens_completion=40),
+    )
+
+    assert outcome.allowed is False
+    assert outcome.terminal == "blocked"
+    assert outcome.reason.startswith("budget_exhausted")
+    assert "token budget" in outcome.reason
+
+
+# @spec CTRL-BUDGET-003
+def test_preflight_blocks_when_reconciled_cloud_cost_meets_budget():
+    from modok_controller.run_ledger import UsageTotals
+
+    outcome = check_preflight_limits(
+        _run(assignment_cloud_budget_usd=1.0),
+        _profile(),
+        reconcile_assignment_usage_fn=lambda run_id: UsageTotals(cost_usd=1.5),
+    )
+
+    assert outcome.allowed is False
+    assert "cloud budget" in outcome.reason
+
+
+# @spec CTRL-BUDGET-004, CTRL-PROP-021
+def test_preflight_treats_reconciliation_failure_as_exhausted_never_unlimited():
+    def raising_reconcile(run_id):
+        raise ReconciliationUnavailableError("logs.db unreachable")
+
+    outcome = check_preflight_limits(
+        _run(assignment_token_budget=100),
+        _profile(),
+        reconcile_assignment_usage_fn=raising_reconcile,
+    )
+
+    assert outcome.allowed is False
+    assert outcome.reason.startswith("budget_exhausted")
+
+
+# @spec CTRL-BUDGET-005
+def test_preflight_allows_when_every_check_passes():
+    from modok_controller.run_ledger import UsageTotals
+
+    outcome = check_preflight_limits(
+        _run(assignment_token_budget=1000),
+        _profile(),
+        reconcile_assignment_usage_fn=lambda run_id: UsageTotals(tokens_prompt=10, tokens_completion=10),
+    )
+
+    assert outcome == GuardOutcome(allowed=True)
+
+
+# ---------------------------------------------------------------------------
+# check_retrieval_limits
+# ---------------------------------------------------------------------------
+
+
+# @spec CTRL-BUDGET-006
+def test_retrieval_limits_blocks_on_iteration_count_without_checking_repeated():
+    called = {"n": 0}
+
+    def exploding_load(run_id, **k):
+        called["n"] += 1
+        raise AssertionError("should not be called -- iteration count already exhausted")
+
+    outcome = check_retrieval_limits(
+        _run(context_retrieval_count=3), _profile(max_context_retrievals=3),
+        load_context_retrievals_fn=exploding_load,
+    )
+
+    assert outcome.allowed is False
+    assert outcome.reason.startswith("budget_exhausted")
+    assert "context-retrieval" in outcome.reason
+    assert called["n"] == 0
+
+
+# @spec CTRL-BUDGET-007
+def test_retrieval_limits_blocks_on_repeated_identical_run_length():
+    retrievals = [
+        {"requested_reference": "helper.py"},
+        {"requested_reference": "helper.py"},
+        {"requested_reference": "helper.py"},
+    ]
+    outcome = check_retrieval_limits(
+        _run(context_retrieval_count=3),
+        _profile(max_context_retrievals=10, max_repeated_identical_retrievals=2),
+        load_context_retrievals_fn=lambda run_id, **k: retrievals,
+    )
+
+    assert outcome.allowed is False
+    assert "repeated identical retrieval" in outcome.reason
+
+
+# @spec CTRL-BUDGET-008
+def test_retrieval_limits_allows_when_both_checks_pass():
+    outcome = check_retrieval_limits(
+        _run(context_retrieval_count=0),
+        _profile(),
+        load_context_retrievals_fn=lambda run_id, **k: [],
+    )
+    assert outcome == GuardOutcome(allowed=True)
+
+
+# ---------------------------------------------------------------------------
+# repeated_identical_retrieval_run_length
+# ---------------------------------------------------------------------------
+
+
+# @spec CTRL-BUDGET-009
+def test_run_length_of_empty_list_is_zero():
+    assert repeated_identical_retrieval_run_length([]) == 0
+
+
+# @spec CTRL-BUDGET-009
+def test_run_length_counts_trailing_identical_run_only():
+    rows = [{"requested_reference": x} for x in ["a", "b", "b", "b"]]
+    assert repeated_identical_retrieval_run_length(rows) == 3
+
+    rows2 = [{"requested_reference": x} for x in ["a", "b", "a"]]
+    assert repeated_identical_retrieval_run_length(rows2) == 1
+
+
+# @spec CTRL-BUDGET-010
+def test_run_length_is_pure_and_deterministic():
+    rows = [{"requested_reference": x} for x in ["x", "x"]]
+    assert repeated_identical_retrieval_run_length(rows) == repeated_identical_retrieval_run_length(rows) == 2
+
+
+# ---------------------------------------------------------------------------
+# reconcile_assignment_usage -- against a real temporary fake logs.db
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_logs_db(path: Path, rows: list[tuple]) -> None:
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        "CREATE TABLE logs (id INTEGER PRIMARY KEY, session_id TEXT, prompt_tokens INTEGER, "
+        "completion_tokens INTEGER, total_tokens INTEGER, cost REAL)"
+    )
+    conn.executemany(
+        "INSERT INTO logs (id, session_id, prompt_tokens, completion_tokens, total_tokens, cost) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    conn.commit()
+    conn.close()
+
+
+# @spec CTRL-ACCT-001
+def test_reconcile_inserts_one_usage_event_per_new_logs_row(tmp_path):
+    logs_db = tmp_path / "logs.db"
+    ledger_db = tmp_path / "run_state.db"
+    _make_fake_logs_db(logs_db, [(1, "run-1", 100, 50, 150, 0.01), (2, "run-1", 10, 10, 20, 0.001)])
+
+    totals = reconcile_assignment_usage("run-1", logs_db_path=logs_db, run_ledger_db_path=ledger_db)
+
+    assert totals.tokens_prompt == 110
+    assert totals.tokens_completion == 60
+    assert round(totals.cost_usd, 4) == 0.011
+
+
+# @spec CTRL-ACCT-002, acceptance criterion 9
+def test_reconcile_twice_with_no_new_rows_does_not_double_count(tmp_path):
+    logs_db = tmp_path / "logs.db"
+    ledger_db = tmp_path / "run_state.db"
+    _make_fake_logs_db(logs_db, [(1, "run-1", 100, 50, 150, 0.01)])
+
+    first = reconcile_assignment_usage("run-1", logs_db_path=logs_db, run_ledger_db_path=ledger_db)
+    second = reconcile_assignment_usage("run-1", logs_db_path=logs_db, run_ledger_db_path=ledger_db)
+
+    assert first == second
+    assert load_usage_totals("run-1", path=ledger_db).total_tokens == 150
+
+
+# @spec CTRL-ACCT-003
+def test_reconcile_survives_simulated_restart(tmp_path):
+    """Simulated restart: fresh call with no in-memory state carried over
+    -- this module already reads only persisted state on every call, so
+    this is the same property as CTRL-ACCT-002 demonstrated across a
+    'restart' rather than two calls in a row."""
+    logs_db = tmp_path / "logs.db"
+    ledger_db = tmp_path / "run_state.db"
+    _make_fake_logs_db(logs_db, [(1, "run-1", 100, 50, 150, 0.01)])
+
+    reconcile_assignment_usage("run-1", logs_db_path=logs_db, run_ledger_db_path=ledger_db)
+    # "restart" -- nothing in this process held any state about run-1 between calls
+    totals = reconcile_assignment_usage("run-1", logs_db_path=logs_db, run_ledger_db_path=ledger_db)
+
+    assert totals.total_tokens == 150
+
+
+# @spec CTRL-ACCT-004
+def test_reconcile_increases_by_exactly_the_new_rows_amount(tmp_path):
+    logs_db = tmp_path / "logs.db"
+    ledger_db = tmp_path / "run_state.db"
+    _make_fake_logs_db(logs_db, [(1, "run-1", 100, 50, 150, 0.01)])
+
+    reconcile_assignment_usage("run-1", logs_db_path=logs_db, run_ledger_db_path=ledger_db)
+
+    conn = sqlite3.connect(str(logs_db))
+    conn.execute(
+        "INSERT INTO logs (id, session_id, prompt_tokens, completion_tokens, total_tokens, cost) "
+        "VALUES (2, 'run-1', 5, 5, 10, 0.002)"
+    )
+    conn.commit()
+    conn.close()
+
+    totals = reconcile_assignment_usage("run-1", logs_db_path=logs_db, run_ledger_db_path=ledger_db)
+    assert totals.total_tokens == 160
+    assert round(totals.cost_usd, 4) == 0.012
+
+
+# @spec CTRL-ACCT-005
+def test_reconcile_raises_when_logs_db_does_not_exist(tmp_path):
+    ledger_db = tmp_path / "run_state.db"
+    try:
+        reconcile_assignment_usage(
+            "run-1", logs_db_path=tmp_path / "does-not-exist.db", run_ledger_db_path=ledger_db
+        )
+        assert False, "expected ReconciliationUnavailableError"
+    except ReconciliationUnavailableError:
+        pass
+
+
+# @spec CTRL-ACCT-005
+def test_reconcile_raises_when_logs_table_missing(tmp_path):
+    logs_db = tmp_path / "logs.db"
+    ledger_db = tmp_path / "run_state.db"
+    conn = sqlite3.connect(str(logs_db))
+    conn.execute("CREATE TABLE something_else (id INTEGER)")
+    conn.commit()
+    conn.close()
+
+    try:
+        reconcile_assignment_usage("run-1", logs_db_path=logs_db, run_ledger_db_path=ledger_db)
+        assert False, "expected ReconciliationUnavailableError"
+    except ReconciliationUnavailableError:
+        pass
+
+
+# @spec CTRL-ACCT-006
+def test_reconcile_never_writes_to_the_fake_logs_db(tmp_path):
+    logs_db = tmp_path / "logs.db"
+    ledger_db = tmp_path / "run_state.db"
+    _make_fake_logs_db(logs_db, [(1, "run-1", 100, 50, 150, 0.01)])
+    mtime_before = logs_db.stat().st_mtime_ns
+    content_before = logs_db.read_bytes()
+
+    reconcile_assignment_usage("run-1", logs_db_path=logs_db, run_ledger_db_path=ledger_db)
+
+    assert logs_db.stat().st_mtime_ns == mtime_before
+    assert logs_db.read_bytes() == content_before
+
+
+# Falls back to zero cost (never raises, never "unlimited") when the fake
+# logs.db has no `cost` column at all -- the documented, tried-then-
+# falls-back behavior for an unconfirmed Bifrost schema detail.
+def test_reconcile_falls_back_to_zero_cost_when_cost_column_absent(tmp_path):
+    logs_db = tmp_path / "logs.db"
+    ledger_db = tmp_path / "run_state.db"
+    conn = sqlite3.connect(str(logs_db))
+    conn.execute(
+        "CREATE TABLE logs (id INTEGER PRIMARY KEY, session_id TEXT, prompt_tokens INTEGER, "
+        "completion_tokens INTEGER, total_tokens INTEGER)"
+    )
+    conn.execute(
+        "INSERT INTO logs (id, session_id, prompt_tokens, completion_tokens, total_tokens) "
+        "VALUES (1, 'run-1', 100, 50, 150)"
+    )
+    conn.commit()
+    conn.close()
+
+    totals = reconcile_assignment_usage("run-1", logs_db_path=logs_db, run_ledger_db_path=ledger_db)
+    assert totals.total_tokens == 150
+    assert totals.cost_usd == 0.0
+
+
+# Sanity check on record_usage_event's own idempotency, used directly by
+# reconcile_assignment_usage -- already covered from run_ledger's own
+# side in test_run_ledger.py, repeated here as a guard against a future
+# regression specifically in how resource_guard calls it.
+def test_record_usage_event_is_idempotent_on_bifrost_log_id(tmp_path):
+    ledger_db = tmp_path / "run_state.db"
+    record_usage_event("run-1", 42, 10, 10, 0, 0.01, path=ledger_db)
+    record_usage_event("run-1", 42, 10, 10, 0, 0.01, path=ledger_db)
+    assert load_usage_totals("run-1", path=ledger_db).total_tokens == 20

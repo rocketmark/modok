@@ -54,10 +54,10 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 ### CTRL-PROP-004: State-machine transition validity
 
 - **Behavioral segment:** Run ledger
-- **Claim:** A run's state only ever transitions along an edge defined in the state diagram (`MODOK-Evolution-Plan.md` §4); no run occupies two terminal states; `EXECUTING` is never entered without a recorded `AUTHORIZED` transition carrying non-null authorization evidence.
+- **Claim:** A run's state only ever transitions along an edge defined in the state diagram (`MODOK-Evolution-Plan.md` §4); no run occupies two terminal states; `EXECUTING` is never entered without a recorded `AUTHORIZED` transition carrying non-null authorization evidence **somewhere in the run's history** — M4G's `BLOCKED -> EXECUTING` resumption edge re-enters `EXECUTING` without a *new* `AUTHORIZED` transition, but only for a run that already carries `authorization_evidence` from its one and only original authorization; it is never itself a path to `EXECUTING` for a run that was never authorized.
 - **Quantifiers:** For every run, for every transition.
 - **Property class:** State-machine / safety invariant.
-- **Authority:** SPECIFIED — basis: Evolution Plan §4, `docs/adr/0009`.
+- **Authority:** SPECIFIED — basis: Evolution Plan §4, `docs/adr/0009`, `docs/adr/0016` (M4G's narrow amendment).
 - **Consequence if false:** Work executes without a recorded authorization — the central safety property of the whole plane.
 - **Downstream dependencies:** CTRL-PROP-005, CTRL-PROP-006, CTRL-PROP-010.
 - **Priority:** High.
@@ -126,8 +126,8 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Consequence if false:** Unbounded memory pressure on a 24 GB shared machine; unmeasured, unpredictable latency; potential OOM affecting the diagnostic plane too.
 - **Downstream dependencies:** none.
 - **Priority:** Medium, **raised to High during the M4G review (2027-01-01):** this claim was intended to be "enforced structurally by the lease mechanism," but reviewing the actual checkout for M4G found `acquire_lease`/`release_lease` (`run_ledger.py`) have zero callers outside their own tests — the property is currently false, not merely unevidenced, despite M4/M4C both implicitly relying on the claim being true.
-- **Disposition:** Candidate — **fix scheduled at M4G.5** (`docs/adr/0016-cognitive-resource-governance.md`): wire the existing, already-tested lease functions into `orchestrator.py`'s dispatch path.
-- **Evidence design:** Required at M4G's LLD; a concurrency-stress test (two runs simultaneously reaching `EXECUTING`, confirming only one acquires the lease and the other waits/fails closed) is the check, against the real orchestrator, not a mock of the lease functions.
+- **Disposition:** Resolved, with a precision correction found while writing M4G's own tests (`docs/adr/0016-cognitive-resource-governance.md`, `docs/specs/ctrl-orchestrator.md` `CTRL-ORCH-012`–`014`). `orchestrator._advance_run` now acquires/releases the run ledger's lease around every `EXECUTING`-phase dispatch — but the lease is keyed **per `run_id`** (a column on that run's own row), not a global semaphore, so what it actually and only protects against is a *second, concurrent controller process* double-dispatching the *same* run. The literal claim's second half ("regardless of how many runs are simultaneously `EXECUTING`") holds for a different, simpler reason: `run_cycle`'s own `for` loop drives every candidate run sequentially, with no threading/async parallelism anywhere in this module (`docs/adr/0006`'s "single controller process, sequential execution through M7") — cross-run concurrency was never possible in the first place, lease or no lease. Stating both halves precisely, rather than letting "enforced structurally by the lease mechanism" imply the lease alone bounds cross-run concurrency, is the fix this review round made.
+- **Evidence design:** `CTRL-ORCH-012`/`013` (lease acquire/release wiring) and `CTRL-ORCH-014` (a foreign, unexpired lease on a run_id blocks a second `_advance_run` call for that same run, simulating a second process) — against the real orchestrator, not a mock of the lease functions. No test claims a cross-run concurrency cap beyond what sequential iteration already guarantees by construction.
 
 ### CTRL-PROP-009: Diagnostic-plane independence from the controller
 
