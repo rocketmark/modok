@@ -360,6 +360,98 @@ Each property below uses a trimmed field set adequate for architecture-level ide
 - **Disposition:** Resolved. The preceding precondition reads (`blocked_reason`, `budget_extensions` freshness) remain ordinary reads and can be stale by the time the atomic transition runs — deliberately acceptable, because the final compare-and-swap is what actually matters and is race-safe regardless of how stale those reads were. `record_budget_extension`/`update_assignment_budget` are not made atomic with the transition (both remain idempotent-safe to repeat: a harmless duplicate audit row, a last-write-wins budget value) — a known, accepted, low-probability-impact residual, not hidden.
 - **Evidence design:** `test_resume_from_budget_extension_is_race_safe_under_concurrent_invocation`, `test_transition_with_expected_from_state_raises_when_state_already_moved`, `test_transition_with_expected_from_state_succeeds_when_state_matches`, `test_transition_without_expected_from_state_behaves_exactly_as_before` (confirming the other 15+ existing `transition()` callers are unaffected).
 
+## M4F properties (added during M4F — Evidence-Driven OODA Execution)
+
+### CTRL-PROP-027: A decision record always names the specific uncertainty, acceptance criterion, or file it targets
+
+- **Behavioral segment:** New decision/outcome activity table (M4F.1), consulted from `execution.py`'s existing dispatch/retry logic
+- **Claim:** No decision record is ever created with a generic or absent justification — each one names the specific target (an acceptance criterion, a file, or a prior `new_evidence_outside_scope` reference) the action is meant to address. This is a precondition for CTRL-PROP-028's relevance-checked classification, not decorative metadata.
+- **Quantifiers:** For every dispatch decision recorded by M4F's new logic, across every run.
+- **Property class:** Provenance / decision-traceability invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md`.
+- **Consequence if false:** Outcome classification degrades to a blanket pass/fail signal, reintroducing exactly the overinterpretation risk CTRL-PROP-028 exists to prevent.
+- **Downstream dependencies:** CTRL-PROP-028.
+- **Priority:** High.
+- **Disposition:** Approved, evidence design required at M4F.1's LLD before implementation.
+- **Evidence design:** example-tested against a real decision-record write missing a target (rejected at construction, not silently accepted with a null/empty field).
+
+### CTRL-PROP-028: Outcome classification never asserts an unverified root-cause conclusion, and only classifies against verification evidence relevant to the targeted criterion
+
+- **Behavioral segment:** Outcome classification (M4F.1/M4F.2) — `new_evidence_outside_scope` / `verification_failed_in_scope` / `target_criterion_verified` / `target_criterion_unresolved` / `repeated_unproductive`
+- **Claim:** A traceback referencing a file outside the current work packet's context is classified only as `new_evidence_outside_scope` — evidence that further investigation may be useful — never as proof the original basis was wrong or that the referenced file contains the root cause. `target_criterion_verified` is asserted only when the *specific* test tied to the decision's named target (identified by node ID from the existing, unnarrowed verification run) is confirmed to have flipped from failing to passing — never from a blanket "the suite exited 0" signal, which could pass for reasons unrelated to the targeted criterion.
+- **Quantifiers:** For every outcome classification produced by M4F's logic, across every combination of traceback content and verification result.
+- **Property class:** Epistemic-qualification / correctness invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` (operator refinement 1 and refinement 7's relevance requirement).
+- **Consequence if false:** MODOK could report verified progress on a hypothesis a passing test never actually exercised, or treat a plausible-looking traceback reference as a confirmed diagnosis — exactly the overinterpretation the operator flagged as the central risk of this milestone.
+- **Downstream dependencies:** CTRL-PROP-027, CTRL-PROP-032.
+- **Priority:** High.
+- **Disposition:** Approved, evidence design required at M4F.2's LLD before implementation.
+- **Evidence design:** example-tested against a fixture where the full suite passes but the specific targeted test was never run/selected (must not classify `target_criterion_verified`); against a fixture where an implicated file is retrieved but the next attempt still fails (must classify `verification_failed_in_scope` or `target_criterion_unresolved`, never a confirmation).
+
+### CTRL-PROP-029: Evidence retrieved via traceback-triggered re-orientation never expands a run's writable paths or authorized permissions, and traceback content is always treated as untrusted input
+
+- **Behavioral segment:** Contradiction-triggered re-orientation (M4F.2), `resolve_retrieval_request`/path-containment (reused from M4C, CTRL-PROP-012)
+- **Claim:** A file path extracted from a pytest traceback is resolved exclusively through the existing `read_file` capability and the existing path-containment check — it is never used to directly mutate `allowed_paths`, never passed to a shell, and never `eval`'d. If resolving the implicated reference would require authorization or paths beyond what the run's existing grant already covers, the run blocks or requests clarification rather than silently expanding its own scope.
+- **Quantifiers:** For every traceback-derived candidate reference, including a crafted/adversarial traceback attempting a path escape or a reference outside the run's authorized repository.
+- **Property class:** Safety / authorization-boundary invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` (operator refinement 2); extends CTRL-PROP-012.
+- **Consequence if false:** A crafted test-failure message could be used to read, or worse write to, a path outside the run's authorized scope — turning an evidence-gathering mechanism into a privilege-escalation surface.
+- **Downstream dependencies:** CTRL-PROP-012.
+- **Priority:** High.
+- **Disposition:** Approved, evidence design required at M4F.2's LLD before implementation.
+- **Evidence design:** example-tested against a real `PathEscapeError`-raising traceback-derived reference (mirroring CTRL-PROP-012's own symlink-escape test), and against a traceback referencing a path genuinely outside the run's authorization (must block/request clarification, never silently retrieve).
+
+### CTRL-PROP-030: Decision and outcome records survive a crash/restart under the same replay-safety discipline as existing run-ledger tables
+
+- **Behavioral segment:** New decision/outcome table (M4F.1), migration code
+- **Claim:** The new table is added via the same idempotent, `PRAGMA table_info`-guarded `ALTER TABLE`/`CREATE TABLE` pattern with a one-time file-copy backup that `context_retrievals`/`usage_events` already use; a crash between writing a decision and recording its outcome neither loses the decision nor duplicates it nor silently advances the run past it on resumption.
+- **Quantifiers:** For every decision/outcome pair, across any crash point between the two writes.
+- **Property class:** Idempotency / replay-safety invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` (operator refinement 6); extends CTRL-PROP-001/020-022's pattern.
+- **Consequence if false:** A resumed run could re-dispatch an action whose decision was already recorded, or lose the record of why an action was taken — undermining the traceability this milestone exists to add.
+- **Downstream dependencies:** none.
+- **Priority:** High.
+- **Disposition:** Approved, evidence design required at M4F.1's LLD before implementation.
+- **Evidence design:** example-tested against a simulated crash immediately after the decision write but before the outcome write, confirming resumption reads the pending decision rather than creating a duplicate or silently skipping it — mirroring M4C's own crash/restart test pattern.
+
+### CTRL-PROP-031: No outcome classification or action selection accepts a model-reported confidence score as evidence
+
+- **Behavioral segment:** Outcome classification, re-orientation selection (M4F.1/M4F.2)
+- **Claim:** Every classification and every re-orientation decision is derived solely from deterministic signals already available to the controller (traceback file-path extraction, test node-ID pass/fail identity, retrieval outcome enum, repeat-count) — never from a worker's self-reported certainty, confidence, or probability field, even if such a field exists in a worker's structured response.
+- **Quantifiers:** For every classification/selection this milestone's logic performs.
+- **Property class:** Correctness / evidence-integrity invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md`; the M4F audit's explicit instruction "do not assume that model-generated confidence scores constitute reliable evidence of progress."
+- **Consequence if false:** A worker's miscalibrated or manipulable self-report could silently steer MODOK's next action, defeating the deterministic-first discipline this entire plane is built on.
+- **Downstream dependencies:** CTRL-PROP-028.
+- **Priority:** Medium.
+- **Disposition:** Approved, evidence design required at M4F.2's LLD before implementation.
+- **Evidence design:** structural review (grep/AST, mirroring CTRL-PROP-016's method) confirming the classification/selection functions never read a confidence-shaped field from a worker response; a fixture test where a worker reports high self-confidence alongside a traceback-implicated out-of-scope file, confirming classification is unaffected by the confidence value.
+
+### CTRL-PROP-032: The specific test tied to a decision's target genuinely executes, and the existing verification command set is never narrowed to accommodate it
+
+- **Behavioral segment:** `run_verifying_step`, verification command execution (unchanged from M1/M4; consulted by M4F.2's outcome classification)
+- **Claim:** A `target_criterion_verified` classification requires the targeted test to have actually run (not skipped, deselected, or marked `xfail`) as part of the existing, full, unnarrowed verification command set (`pytest`, unchanged) — never a specially-scoped sub-run invoked only for the targeted test, which could mask a regression elsewhere that the full suite would have caught.
+- **Quantifiers:** For every `target_criterion_verified` classification.
+- **Property class:** Verification-integrity invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` (operator refinement 7).
+- **Consequence if false:** MODOK could report verified engineering progress on a test that was never actually exercised, or ship a change that silently broke something the narrowed check set no longer covered.
+- **Downstream dependencies:** CTRL-PROP-028.
+- **Priority:** High.
+- **Disposition:** Approved, evidence design required at M4F.2's LLD before implementation.
+- **Evidence design:** example-tested against a fixture where the targeted test is present but skipped/deselected in the actual run output (must not classify `target_criterion_verified`), and against a fixture confirming the full existing command set is unchanged between a run with and without M4F.2's logic active.
+
+### CTRL-PROP-033: A Quine-surfaced match is evidence warranting investigation, never proof of an identical root cause, wherever future decision logic consumes it
+
+- **Behavioral segment:** `SimilarityMatch.review_status`, `actionable-issue-pattern` standing query (diagnostic plane, pre-existing) — this property states how any future OODA-era decision logic must treat their output, not a change to the diagnostic plane itself
+- **Claim:** A `KnownIssue`/`Fix` match surfaced via the existing `actionable-issue-pattern` standing query, or a `SimilarityMatch` node's `candidate`/`confirmed` `review_status`, is treated by any controller-side decision logic as evidence that a prior fix may be relevant — never as license to skip verification, reuse the prior fix's diff unverified, or assert the current issue's root cause is identical without independent confirmation.
+- **Quantifiers:** For every controller-side consumption of a diagnostic-plane similarity/recurrence signal, present or future.
+- **Property class:** Epistemic-qualification invariant.
+- **Authority:** SPECIFIED — basis: `docs/adr/0017-evidence-driven-ooda-execution.md` (operator refinement 5); restates the diagnostic plane's own existing `candidate`/`confirmed` semantics (`docs/high-level-design.md` Key Design Decision #4) as a constraint on this plane's future consumption of them.
+- **Consequence if false:** A future OODA decision step could shortcut real verification on the strength of a superficial signature match, reintroducing exactly the overinterpretation risk this milestone's outcome-classification properties (CTRL-PROP-028) exist to prevent, at the cross-issue rather than within-run level.
+- **Downstream dependencies:** none (no controller-side consumer exists yet — this property constrains the one this ADR deliberately does not build, M4F.4, should a future milestone revisit it).
+- **Priority:** Medium.
+- **Disposition:** Approved. No evidence design yet — no code path exists to test; revisit when a future milestone builds a controller-side consumer of this signal.
+
 ## Residual note
 
 These ten properties from M0/M1, plus seven from M2, are the ones each review round specifically asked to be identified. They are not claimed to be exhaustive — a fuller property-discovery pass belongs with each owning LLD as further milestones add code, per standard MAPS/LID integration (MAPS runs "after a LID map or equivalent understanding exists"). The M1 properties were registered ahead of their code and required evidence design at each owning LLD; the M2 properties were registered alongside already-built, already-tested code, several (CTRL-PROP-013 specifically) verified empirically against this machine before implementation even began, precisely because the claim could not safely be assumed true from documentation or precedent alone. Evidence design for every property remains ordinary tests-first LID sequencing, not something deferred to M6 (which concerns only whether a formal LAPS proof is later built for any of these, a separate and higher bar). CTRL-PROP-008 (bounded local inference concurrency) was found, during the M4G review, to have been asserted as structurally enforced when it was not actually wired — a reminder that a property's `Disposition` reflects what was last actually checked against the code, not a permanent guarantee once written.
