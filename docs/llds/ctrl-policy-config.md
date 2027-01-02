@@ -81,6 +81,10 @@ def is_authorized_actor(actor_login: str, actor_type: ActorType, policy: Project
 
 - Where the controller actually obtains `actor_type` for a given GitHub login at runtime (a REST API call, cached, as part of M1.2b/M1.3) is not decided here — this LLD defines the policy predicate `is_authorized_actor` takes it as an already-classified input.
 
+### Superseded M4G
+
+`policy.toml` gains a `[resource_profiles.<name>]` table and `ProjectPolicy` gains a `resource_profile: str = "engineering"` field — see `docs/llds/ctrl-resource-guard.md`, which is the owning LLD for `ResourceProfile` itself and everything that consumes it. This file's own Decisions table entry ("a separate file keeps the controller's config ownership clean") is exactly why resource profiles live here rather than in MODOK's `~/.modok/config.toml`, per ADR-0016's correction to its own original wording.
+
 ## References
 
 - `docs/adr/0009-revision-specific-authorization.md`

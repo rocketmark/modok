@@ -67,3 +67,18 @@ LLD: `docs/llds/ctrl-run-ledger.md`
 ## Live-state fetch (deferred scope)
 
 - [D] **CTRL-RUN-019**: A real GitHub API implementation of `LiveIssueState` fetching. Deferred — blocked on provisioning the controller's own GitHub bot identity/token (M0 review open item), not a design gap in this LLD. `authorize`/`check_before_execution` take `LiveIssueState` as an injected value and are fully specified and tested independent of how it is obtained.
+
+---
+
+## Cognitive resource governance (M4G)
+
+LLD: `docs/llds/ctrl-resource-guard.md`.
+
+- [x] **CTRL-RUN-025** [C]: On an existing `run_state.db` predating M4G (missing `resource_profile`/`assignment_token_budget`/`assignment_cloud_budget_usd`/`parent_run_id`), `_connect` shall take a file-copy backup of the database before running `ALTER TABLE runs ADD COLUMN` for each missing column, and shall not repeat the backup or any `ALTER TABLE` on a subsequent connection once all four columns are present — same idempotent-migration discipline as `CTRL-RUN-024`, a distinct backup file (`<db_path>.pre-m4g.bak`).
+- [x] **CTRL-RUN-026** [U]: `check_before_execution` shall set `resource_profile`, `assignment_token_budget`, and `assignment_cloud_budget_usd` on the run's first `AUTHORIZED -> EXECUTING` transition only (the same call, and the same "once only" semantics, as `CTRL-RUN-020`'s `execution_started_at`), and shall leave all three unchanged on every subsequent `RETRY_WAIT -> EXECUTING` re-entry for the same run, even if the operator's policy file changes in between.
+- [x] **CTRL-RUN-027** [U]: `record_usage_event(run_id, bifrost_log_id, ...)` shall insert exactly one `usage_events` row per distinct `bifrost_log_id`, and shall insert nothing (not raise, not overwrite) when called again with a `bifrost_log_id` already present for any run — `INSERT OR IGNORE` on the `UNIQUE` constraint.
+- [x] **CTRL-RUN-028** [U]: `load_usage_totals(run_id)` shall return the sum of `tokens_prompt`, `tokens_completion`, `tokens_reasoning`, and `cost_usd` across every `usage_events` row for that `run_id`, and a zero-valued `UsageTotals` (never `None` or a raised error) when none exist.
+- [x] **CTRL-RUN-029** [U]: `record_budget_extension(run_id, extension_type, amount, authorized_by, justification)` shall insert exactly one `budget_extensions` row, and shall never overwrite or delete a prior extension row for the same `run_id` — every extension is its own permanent record.
+- [x] **CTRL-RUN-030** [U]: `resume_from_budget_extension(run_id)` shall raise `InvalidTransitionError` and perform no transition when the run's `blocked_reason` is not a member of `RESUMABLE_BLOCKED_REASONS` (`"budget_exhausted"` or `"paused_by_operator"`), or when no `budget_extensions` row exists for that `run_id`.
+- [x] **CTRL-RUN-031** [U]: `resume_from_budget_extension(run_id)` shall transition the run from `BLOCKED` to `EXECUTING` (reason `"budget extension authorized"`) when both `CTRL-RUN-030` preconditions are satisfied. No other function in this codebase calls `transition(run_id, "EXECUTING")` against a `BLOCKED` run — `resume_from_budget_extension` is this project's one call site for the new edge, by code review, not by a mechanical guarantee the state machine itself enforces (the edge is unconditional in `TRANSITIONS` once added, exactly like every other edge).
+- [x] **CTRL-RUN-032** [U]: A run created via `create_run_from_candidate` shall have `parent_run_id` equal to `NULL`/`None` unless a future caller explicitly sets it (no current caller does) — unused extensibility stub (M4G.8), not yet read or enforced anywhere.
