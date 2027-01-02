@@ -148,6 +148,24 @@ def test_closing_refs_ignores_cross_repo():
 # @spec GHING-RES-002
 def test_closing_refs_empty_body():
     assert _parse_closing_refs("") == []
+
+
+# @spec M4F.3 (cumulative-learning ingestion, verified rather than built
+# new): the controller's own draft-PR body builder
+# (controller/src/modok_controller/draft_pr.py's build_pr_body) emits
+# exactly "Resolves #<N>." -- confirmed by
+# controller/tests/test_draft_pr.py's
+# test_build_pr_body_emits_a_real_github_closing_keyword_reference.
+# This test confirms the OTHER half of the claim from this plane's own
+# side: that exact phrase is recognized by the closing-keyword pattern
+# above, so a human merging a MODOK-authored draft PR causes the
+# EXISTING ingestion pipeline (docs/adr/0017) to write
+# CustomerIssue -[:RESOLVED_BY]-> Fix with zero new code -- neither
+# plane can import the other's private parser/builder directly
+# (ADR-0001), so this claim is verified as two independent,
+# cross-referenced tests rather than one cross-importing test.
+def test_closing_refs_recognizes_the_controllers_own_draft_pr_phrasing():
+    assert _parse_closing_refs("Resolves #9001.") == [9001]
     assert _parse_closing_refs(None) == []  # type: ignore[arg-type]
 
 

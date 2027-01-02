@@ -160,6 +160,32 @@ def test_approved_command_actually_executes(tmp_path):
     assert "hello" in result.stdout_excerpt
 
 
+# @spec M4F: --junitxml added purely additively to the existing approved
+# pytest command, never substituting the statically-declared base.
+@_MACOS_ONLY
+def test_approved_command_extra_args_appends_without_replacing_base(tmp_path):
+    from modok_controller.capabilities.runners import run_approved_command
+
+    result = run_approved_command(
+        "echo_args",
+        tmp_path,
+        approved_commands={"echo_args": ("python3", "-c", "import sys; print(sys.argv[1:])")},
+        extra_args=("--extra-flag",),
+    )
+    assert result.status == "ok"
+    assert "--extra-flag" in result.stdout_excerpt
+
+
+def test_unapproved_command_with_extra_args_still_returns_error_without_subprocess(tmp_path):
+    from modok_controller.capabilities.runners import run_approved_command
+
+    result = run_approved_command(
+        "not-a-real-policy", tmp_path, approved_commands={}, extra_args=("--whatever",)
+    )
+    assert result.status == "error"
+    assert "not an approved command" in result.error_message
+
+
 def test_register_into_registers_run_approved_command():
     from modok_controller.capabilities.runners import register_into
     from modok_controller.capability import CapabilityRegistry, SideEffect

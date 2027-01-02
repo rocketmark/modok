@@ -38,6 +38,9 @@ from modok_controller.execution import (
     DEFAULT_PROFILE,
     StepResult,
     build_task_result,
+    current_worktree_diff,
+    handle_verification_failure_reorientation,
+    record_target_criterion_outcome,
 )
 from modok_controller.execution import (
     run_executing_step as _default_run_executing_step,
@@ -60,6 +63,7 @@ from modok_controller.run_ledger import (
     fail_run,
     get_run,
     increment_retry_count,
+    pending_reorientation_resume,
     release_lease,
     transition,
 )
@@ -114,6 +118,12 @@ def _advance_run(
     check_preflight_limits_fn: Callable[..., GuardOutcome] = check_preflight_limits,
     acquire_lease_fn: Callable[..., bool] = acquire_lease,
     release_lease_fn: Callable[..., None] = release_lease,
+    pending_reorientation_resume_fn: Callable[..., dict | None] = pending_reorientation_resume,
+    handle_verification_failure_reorientation_fn: Callable[..., StepResult] = (
+        handle_verification_failure_reorientation
+    ),
+    record_target_criterion_outcome_fn: Callable[..., None] = record_target_criterion_outcome,
+    current_worktree_diff_fn: Callable[..., str] = current_worktree_diff,
 ) -> None:
     """Drive a run forward from wherever it currently is -- never re-doing
     a step already committed, never skipping a run that stopped partway
@@ -215,9 +225,36 @@ def _advance_run(
         state = "VERIFYING"
 
     if state == "VERIFYING":
+        # @spec CTRL-DECIDE-034 fix (M4F, independent review): a crash
+        # between a prior re-orientation's own transaction committing
+        # and the RETRY_WAIT transition that should have followed never
+        # happened is not a fresh VERIFYING failure -- resume the
+        # already-recorded decision directly, without re-running
+        # verification, recording a second decision, or skipping the
+        # repair attempt this cycle was always going to consume.
+        resume = pending_reorientation_resume_fn(run, path=path)
+        if resume is not None:
+            increment_retry_count(run_id, path=path)
+            transition(
+                run_id, "RETRY_WAIT",
+                reason=f"resuming recorded decision: {resume['basis']}", path=path,
+            )
+            return
+
         verify_result = run_verifying_step_fn(run)
 
         if verify_result.outcome == "advance":
+            # @spec CTRL-DECIDE-013 through CTRL-DECIDE-016 (M4F): if a
+            # prior decision named a target for this run, positively
+            # confirm (never infer from the suite-level pass alone)
+            # whether that specific target is what actually passed. The
+            # winning diff is read fresh from the worktree (the same
+            # "never carried in memory from a prior call" discipline
+            # build_task_result already uses) -- it was applied by a
+            # PRIOR EXECUTING call, not available in this call's memory.
+            record_target_criterion_outcome_fn(
+                run, verify_result, current_worktree_diff_fn(run), db_path=path,
+            )
             transition(run_id, "REVIEW_READY", reason=verify_result.reason, path=path)
             state = "REVIEW_READY"
         else:
@@ -234,8 +271,27 @@ def _advance_run(
                     block_run(run_id, guard_outcome.reason, path=path)
                 _cleanup_run_worktree(run, policy, path=path)
                 return
+
+            # @spec CTRL-DECIDE-007 through CTRL-DECIDE-012 (M4F.2):
+            # before an ordinary retry, see whether the failure's own
+            # traceback implicates evidence outside the currently
+            # compiled context -- and if so, retrieve it (or, when
+            # genuinely outside this run's authorized scope, block for
+            # human clarification) instead of blindly retrying
+            # unchanged. retry_count is still incremented exactly as
+            # before either way -- re-orientation enriches what context
+            # the next repair attempt has, it does not change whether
+            # that attempt counts as one.
+            reorientation_result = handle_verification_failure_reorientation_fn(
+                run, policy.local_repo_path, verify_result, profile=resource_profile, db_path=path,
+            )
+            if reorientation_result.outcome == "blocked":
+                block_run(run_id, reorientation_result.reason, path=path)
+                _cleanup_run_worktree(run, policy, path=path)
+                return
+
             increment_retry_count(run_id, path=path)
-            transition(run_id, "RETRY_WAIT", reason=verify_result.reason, path=path)
+            transition(run_id, "RETRY_WAIT", reason=reorientation_result.reason, path=path)
             return
 
     # M4.5: open a draft PR before marking COMPLETED -- "completed" for
@@ -291,6 +347,12 @@ def run_cycle(
     build_task_result_fn: Callable[..., object] = build_task_result,
     github_api_fn: Callable[[], GitHubPrApi] = HttpGitHubApi,
     resource_profile: ResourceProfile = DEFAULT_PROFILE,
+    pending_reorientation_resume_fn: Callable[..., dict | None] = pending_reorientation_resume,
+    handle_verification_failure_reorientation_fn: Callable[..., StepResult] = (
+        handle_verification_failure_reorientation
+    ),
+    record_target_criterion_outcome_fn: Callable[..., None] = record_target_criterion_outcome,
+    current_worktree_diff_fn: Callable[..., str] = current_worktree_diff,
 ) -> CycleResult:
     # @spec CTRL-ORCH-001
     consume_result = consume_once(project_slug, policy, path=path, modok_call=modok_call)
@@ -327,6 +389,10 @@ def run_cycle(
                 build_task_result_fn=build_task_result_fn,
                 github_api_fn=github_api_fn,
                 resource_profile=resource_profile,
+                pending_reorientation_resume_fn=pending_reorientation_resume_fn,
+                handle_verification_failure_reorientation_fn=handle_verification_failure_reorientation_fn,
+                record_target_criterion_outcome_fn=record_target_criterion_outcome_fn,
+                current_worktree_diff_fn=current_worktree_diff_fn,
             )
         except LiveFetchError:
             # @spec CTRL-ORCH-008 -- isolate a live-fetch failure to this one
